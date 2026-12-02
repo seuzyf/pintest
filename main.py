@@ -1,6 +1,6 @@
+# 主 UI 文件（替换原 `import tkinter as tk.py` 的同名文件）
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from PIL import Image, ImageTk
 import cv2
 import numpy as np
 import os
@@ -21,121 +21,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MainUI")
 
+# 引入已解耦的模块
 from camera_manager import OptCamera
 from vision_engine import VisionEngine
+from ui_components import ScrollableFrame, ZoomableCanvas, SNInputDialog
+from utils import save_detection_result
+# ========= 新增引入 =========
+from config_manager import ConfigManager
+from ng_board import NGBoard
+# ============================
 
-class ScrollableFrame(ttk.Frame):
-    def __init__(self, container, *args, **kwargs):
-        super().__init__(container, *args, **kwargs)
-        self.canvas = tk.Canvas(self, bg="#2E2E2E", highlightthickness=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.scrollable_frame = ttk.Frame(self.canvas)
-
-        self.scrollable_frame.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(
-                scrollregion=self.canvas.bbox("all")
-            )
-        )
-
-        self.window_id = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
-        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfig(self.window_id, width=e.width))
-
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
-
-    def update_scroll_bindings(self):
-        def _on_mousewheel(event):
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        def bind_tree(widget):
-            widget.bind("<MouseWheel>", _on_mousewheel)
-            for child in widget.winfo_children():
-                bind_tree(child)
-        bind_tree(self.canvas)
-
-class ZoomableCanvas(tk.Canvas):
-    def __init__(self, master, **kwargs):
-        super().__init__(master, **kwargs, highlightthickness=0)
-        self.bind("<MouseWheel>", self.on_zoom)
-        self.bind("<ButtonPress-3>", self.on_pan_start)
-        self.bind("<B3-Motion>", self.on_pan_drag)
-        self.bind("<Configure>", self.on_resize)
-        
-        self.org_image_pil = None 
-        self.tk_image = None      
-        self.scale = 1.0
-        self.offset_x = 0.0
-        self.offset_y = 0.0
-        self._pan_start = None
-
-    def load_image(self, cv_img):
-        if cv_img is None: return
-        cv_img = cv2.cvtColor(cv_img, cv2.COLOR_GRAY2RGB) if len(cv_img.shape) == 2 else cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-        self.org_image_pil = Image.fromarray(cv_img)
-        self._reset_view()
-        self.redraw()
-
-    def swap_image(self, cv_img):
-        if cv_img is None: return
-        cv_img = cv2.cvtColor(cv_img, cv2.COLOR_GRAY2RGB) if len(cv_img.shape) == 2 else cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-        self.org_image_pil = Image.fromarray(cv_img)
-        self.redraw()
-
-    def _reset_view(self):
-        cw, ch = self.winfo_width(), self.winfo_height()
-        if not self.org_image_pil: return
-        iw, ih = self.org_image_pil.size
-        if cw > 0 and ch > 0:
-            self.scale = min(cw/iw, ch/ih) * 0.9
-            self.offset_x = (cw - iw * self.scale) / 2
-            self.offset_y = (ch - ih * self.scale) / 2
-
-    def redraw(self):
-        if self.org_image_pil is None: return
-        cw, ch = self.winfo_width(), self.winfo_height()
-        x1 = max(0, int(-self.offset_x / self.scale))
-        y1 = max(0, int(-self.offset_y / self.scale))
-        iw, ih = self.org_image_pil.size
-        x2 = min(iw, int((cw - self.offset_x) / self.scale) + 1)
-        y2 = min(ih, int((ch - self.offset_y) / self.scale) + 1)
-        
-        if x2 <= x1 or y2 <= y1:
-            self.delete("img_bg")
-            return
-
-        region = self.org_image_pil.crop((x1, y1, x2, y2))
-        disp_w, disp_h = int((x2 - x1) * self.scale), int((y2 - y1) * self.scale)
-        if disp_w <= 0 or disp_h <= 0: return
-        
-        self.tk_image = ImageTk.PhotoImage(region.resize((disp_w, disp_h), Image.NEAREST))
-        self.delete("img_bg")
-        self.create_image(x1 * self.scale + self.offset_x, y1 * self.scale + self.offset_y, image=self.tk_image, anchor="nw", tags="img_bg")
-        self.tag_lower("img_bg")
-
-    def on_zoom(self, event):
-        if self.org_image_pil is None: return
-        factor = 1.1 if event.delta > 0 else 0.9
-        mouse_img_x = (event.x - self.offset_x) / self.scale
-        mouse_img_y = (event.y - self.offset_y) / self.scale
-        self.scale *= factor
-        self.offset_x = event.x - mouse_img_x * self.scale
-        self.offset_y = event.y - mouse_img_y * self.scale
-        self.redraw()
-        self.event_generate("<<ViewChanged>>")
-
-    def on_pan_start(self, event): self._pan_start = (event.x, event.y)
-    def on_pan_drag(self, event):
-        if not self._pan_start: return
-        self.offset_x += event.x - self._pan_start[0]
-        self.offset_y += event.y - self._pan_start[1]
-        self._pan_start = (event.x, event.y)
-        self.redraw()
-        self.event_generate("<<ViewChanged>>")
-        
-    def on_resize(self, event): self.redraw(); self.event_generate("<<ViewChanged>>")
-    def img2canvas(self, ix, iy): return ix * self.scale + self.offset_x, iy * self.scale + self.offset_y
-    def canvas2img(self, cx, cy): return int((cx - self.offset_x) / self.scale), int((cy - self.offset_y) / self.scale)
 
 class ModernUI(tk.Tk):
     def __init__(self):
@@ -147,50 +42,56 @@ class ModernUI(tk.Tk):
         self.configure(bg="#2E2E2E")
         self._init_styles()
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
-        
+
         self.cap = None
         self.is_live = False
         self.latest_frame = None
-        
+
         self.auto_trigger_on = False
         self.last_check_time = 0
-        self.preview_live = True 
+        self.preview_live = True
         self.trigger_waiting = False
         self.trigger_cooldown = False
-        
+
         self.showing_result = False
         self.last_move_check_time = 0
+        self.wait_remove = False
 
         self.cv_img = None
         self.draw_mode = None
         self.rect_start = None
         self.temp_rect_id = None
-        
+
         self.tmpl_boxes = {'frame_1': [], 'pin_1': [], 'frame_2': [], 'pin_2': []}
         self.mark_boxes = []
-        
+
         self.test_img_list = []
         self.curr_idx = -1
         self.test_rois = []
-        
+
         self.var_preview_mode = tk.BooleanVar(value=False)
         self.var_dist_thresh = tk.DoubleVar(value=50.0)
         self.var_pixel_size = tk.DoubleVar(value=5.0)
-        
+
         self.var_save_path = tk.StringVar(value="")
         self.var_task_order = tk.StringVar(value="")
         self.var_emp_id = tk.StringVar(value="")
         self.current_sn = ""
-        
-        self.sn_window = None
-        # --- 新增记忆扫码框绝对坐标 ---
-        self.sn_window_x = None
-        self.sn_window_y = None
+
+        # 使用独立的扫码对话框模块
+        self.sn_dialog = SNInputDialog(self, self.on_sn_entered)
 
         self.stats_task_order = ""
         self.stats_ok_count = 0
         self.stats_ng_count = 0
         self.stats_total_count = 0
+
+        # ===== 调整模式状态变量 =====
+        self.adjust_mode = False
+        self.drag_info = None
+
+        # ===== 新增：配置管理器（先于 _init_layout 初始化） =====
+        self.config_manager = ConfigManager()
 
         self._init_layout()
         self.canvas.bind("<<ViewChanged>>", self.redraw_overlays)
@@ -209,32 +110,32 @@ class ModernUI(tk.Tk):
     def _init_layout(self):
         sidebar_container = ttk.Frame(self, width=320)
         sidebar_container.pack(side="left", fill="y", padx=5, pady=5)
-        
+
         cam_frame = ttk.LabelFrame(sidebar_container, text="📷 相机控制")
         cam_frame.pack(side="top", fill="x", pady=(0, 10))
         self.btn_cam = ttk.Button(cam_frame, text="打开相机", command=self.toggle_camera)
         self.btn_cam.pack(fill="x", padx=5, pady=2)
         ttk.Button(cam_frame, text="手动取图 (Enter)", command=self.capture_image).pack(fill="x", padx=5, pady=2)
-        
+
         self.sidebar = ttk.Notebook(sidebar_container)
         self.sidebar.pack(fill="both", expand=True)
-        
+
         self.tab_template = ScrollableFrame(self.sidebar)
         self.sidebar.add(self.tab_template, text="1. 双模板制作")
         self._init_tab_template(self.tab_template.scrollable_frame)
-        
+
         self.tab_detect = ScrollableFrame(self.sidebar)
         self.sidebar.add(self.tab_detect, text="2. 批量检测")
         self._init_tab_detect(self.tab_detect.scrollable_frame)
-        
+
         self.sidebar.bind("<<NotebookTabChanged>>", self.on_tab_changed)
-        
+
         self.after(100, lambda: self.tab_template.update_scroll_bindings())
         self.after(100, lambda: self.tab_detect.update_scroll_bindings())
 
         self.status_bar_frame = ttk.Frame(self)
         self.status_bar_frame.pack(side="bottom", fill="x", padx=10, pady=5)
-        
+
         self.lbl_status = ttk.Label(self.status_bar_frame, text="就绪", wraplength=800, font=("Segoe UI", 11, "bold"))
         self.lbl_status.pack(side="left", fill="x", expand=True)
 
@@ -247,128 +148,165 @@ class ModernUI(tk.Tk):
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
 
+        # ===== 新增：NG看板（浮动于右上角） =====
+        self.ng_board = NGBoard(self, self.config_manager)
+        self.ng_board.place(relx=1.0, rely=0.0, anchor="ne", x=-10, y=10)
+        logger.info("NG看板已就绪（默认密码 %s，可通过右键管理员按钮修改）",
+                    ConfigManager.DEFAULT_PASSWORD)
+
     def _init_tab_template(self, p):
         f = ttk.Frame(p); f.pack(fill="x", padx=10, pady=10)
         ttk.Button(f, text="📂 加载标准图", command=self.load_img_template).pack(fill="x")
         ttk.Separator(f).pack(fill="x", pady=10)
-        
+
         lf1 = ttk.LabelFrame(f, text=" 模板 1 (蓝色/绿色) "); lf1.pack(fill="x", pady=5)
         ttk.Button(lf1, text="🖊️ 画基准框 [1]", command=lambda: self.set_mode('frame_1')).pack(fill="x", pady=2)
         ttk.Button(lf1, text="🖊️ 画Pin区域 [1]", command=lambda: self.set_mode('pin_1')).pack(fill="x", pady=2)
-        
+
         lf2 = ttk.LabelFrame(f, text=" 模板 2 (橙色/黄色) "); lf2.pack(fill="x", pady=5)
         ttk.Button(lf2, text="🖊️ 画基准框 [2]", command=lambda: self.set_mode('frame_2')).pack(fill="x", pady=2)
         ttk.Button(lf2, text="🖊️ 画Pin区域 [2]", command=lambda: self.set_mode('pin_2')).pack(fill="x", pady=2)
-        
+
         lf3 = ttk.LabelFrame(f, text=" 定位与矫正 (Mark点) "); lf3.pack(fill="x", pady=5)
         ttk.Button(lf3, text="🖊️ 绘制Mark点", command=lambda: self.set_mode('mark')).pack(fill="x", pady=2)
         ttk.Button(lf3, text="🗑️ 删除上一个Mark", command=self.delete_last_mark).pack(fill="x", pady=2)
-        
+
         ttk.Button(f, text="🗑️ 清除所有画框", command=self.clear_tmpl_boxes).pack(fill="x", pady=10)
-        
+
         ttk.Label(f, text="参数设置:").pack(anchor="w")
         self.s_min = tk.Scale(f, from_=0, to=255, orient="h", label="Min Thresh", bg="#2E2E2E", fg="white", command=self.upd_view); self.s_min.set(80); self.s_min.pack(fill="x")
         self.s_max = tk.Scale(f, from_=0, to=255, orient="h", label="Max Thresh", bg="#2E2E2E", fg="white", command=self.upd_view); self.s_max.set(255); self.s_max.pack(fill="x")
         self.s_area = tk.Scale(f, from_=1, to=100, orient="h", label="Min Area", bg="#2E2E2E", fg="white"); self.s_area.set(10); self.s_area.pack(fill="x")
-        
-        # --- 增设基准边最小连续宽度限制 ---
+
         self.s_edge_min_len = tk.Scale(f, from_=1, to=200, orient="h", label="找边最小连续限制 (像素数)", bg="#2E2E2E", fg="white", command=self.upd_view)
         self.s_edge_min_len.set(20)
         self.s_edge_min_len.pack(fill="x")
-        
+
         param_f = ttk.Frame(f)
         param_f.pack(fill="x", pady=5)
-        
+
         dist_f = ttk.Frame(param_f)
         dist_f.pack(side="left", padx=(0, 10))
         ttk.Label(dist_f, text="偏移合格阈值(um):").pack(side="left")
         ttk.Entry(dist_f, textvariable=self.var_dist_thresh, width=6).pack(side="left", padx=(2,0))
-        
+
         px_f = ttk.Frame(param_f)
         px_f.pack(side="left")
         ttk.Label(px_f, text="单像素距离(um):").pack(side="left")
         ttk.Entry(px_f, textvariable=self.var_pixel_size, width=6).pack(side="left", padx=(2,0))
-        
+
         ttk.Checkbutton(f, text="二值化预览", variable=self.var_preview_mode, command=self.upd_view).pack(fill="x", pady=5)
         ttk.Button(f, text="⚡ 生成双模板预览", command=self.analyze_template).pack(fill="x", pady=5)
+
+        self.btn_adjust = tk.Button(
+            f, text="调整模板", command=self.toggle_adjust_mode,
+            bg="#4A4A4A", fg="white", relief="flat", padx=5, pady=2,
+            font=("Segoe UI", 10)
+        )
+        self.btn_adjust.pack(fill="x", pady=5)
+
         ttk.Button(f, text="💾 保存基础模板文件", command=self.save_template).pack(fill="x", pady=5)
 
     def _init_tab_detect(self, p):
         f = ttk.Frame(p); f.pack(fill="x", padx=10, pady=10)
-        
+
         prog_f = ttk.Frame(f)
         prog_f.pack(fill="x", pady=(0, 10))
         ttk.Button(prog_f, text="📂 加载程序", command=self.load_program).pack(side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(prog_f, text="💾 保存程序", command=self.save_program).pack(side="left", fill="x", expand=True, padx=(2, 0))
-        
+
         ttk.Separator(f).pack(fill="x", pady=5)
-        
+
         ttk.Button(f, text="📂 加载模板文件", command=self.load_template_file).pack(fill="x")
         ttk.Button(f, text="📂 加载测试文件夹", command=self.load_test_folder).pack(fill="x", pady=5)
-        
+
         nav = ttk.Frame(f); nav.pack(fill="x")
         ttk.Button(nav, text="< 上张", width=8, command=self.prev_img).pack(side="left")
         self.lbl_idx = ttk.Label(nav, text="0/0"); self.lbl_idx.pack(side="left", expand=True)
         ttk.Button(nav, text="下张 >", width=8, command=self.next_img).pack(side="right")
-        
+
         ttk.Separator(f).pack(fill="x", pady=10)
-        
+
         path_lf = ttk.LabelFrame(f, text=" 检测数据存储设置 ")
         path_lf.pack(fill="x", pady=5)
-        
+
         task_emp_frame = ttk.Frame(path_lf)
         task_emp_frame.pack(fill="x", padx=5, pady=(5, 2))
-        
+
         ttk.Label(task_emp_frame, text="任务令:").pack(side="left")
         self.entry_task = tk.Entry(task_emp_frame, textvariable=self.var_task_order, width=12, font=("Segoe UI", 10))
         self.entry_task.pack(side="left", padx=(2, 10))
-        
+
         ttk.Label(task_emp_frame, text="测试员工号:").pack(side="left")
         self.entry_emp = tk.Entry(task_emp_frame, textvariable=self.var_emp_id, width=10, font=("Segoe UI", 10))
         self.entry_emp.pack(side="left", padx=(2, 0))
 
         ttk.Button(path_lf, text="📁 设置根保存路径", command=self.select_save_path).pack(fill="x", padx=5, pady=2)
-        
+
         self.lbl_save_path = ttk.Label(path_lf, text="【未设置保存路径】", foreground="red")
         if self.var_save_path.get():
             self.lbl_save_path.config(text=self.var_save_path.get(), foreground="#AAA")
         self.lbl_save_path.pack(fill="x", padx=5, pady=(0,5))
-        
+
         sn_lf = ttk.LabelFrame(f, text=" 扫码触发检测 (SN输入) ")
         sn_lf.pack(fill="x", pady=5)
         ttk.Button(sn_lf, text="🔍 扫码枪输入 SN (弹窗)", command=self.open_sn_dialog).pack(fill="x", padx=5, pady=5)
 
         ttk.Separator(f).pack(fill="x", pady=10)
-        
+
         auto_lf = ttk.LabelFrame(f, text=" 自动触发检测 (需Mark点) ")
         auto_lf.pack(fill="x", pady=5)
-        
+
         auto_row = ttk.Frame(auto_lf)
         auto_row.pack(fill="x", padx=5, pady=5)
-        
+
         self.var_auto_trigger = tk.BooleanVar(value=False)
         self.chk_auto = ttk.Checkbutton(auto_row, text="勾选开启自动检测", variable=self.var_auto_trigger, command=self.on_auto_switch)
         self.chk_auto.pack(side="left")
-        
+
         self.var_delay = tk.DoubleVar(value=0.5)
         tk.Scale(auto_lf, from_=0, to=10, resolution=0.1, orient="h", label="匹配后延迟触发 (0-10s)", variable=self.var_delay, bg="#2E2E2E", fg="white").pack(fill="x", padx=5, pady=2)
-        
+
         self.var_mark_exp = tk.IntVar(value=20)
         tk.Scale(auto_lf, from_=0, to=100, orient="h", label="Mark点搜索范围外扩 (0-100%)", variable=self.var_mark_exp, bg="#2E2E2E", fg="white").pack(fill="x", padx=5, pady=2)
-        
+
         ttk.Separator(f).pack(fill="x", pady=10)
-        
+
         ttk.Label(f, text="检测画框:", font=("",10,"bold")).pack(anchor="w")
         ttk.Button(f, text="📥 加载模板1检测框", command=lambda: self.load_tmpl_roi('1')).pack(fill="x", pady=2)
         ttk.Button(f, text="📥 加载模板2检测框", command=lambda: self.load_tmpl_roi('2')).pack(fill="x", pady=2)
         ttk.Button(f, text="🖊️ 画待测区 (用模板1检测)", command=lambda: self.set_mode('test_roi_1')).pack(fill="x", pady=2)
         ttk.Button(f, text="🖊️ 画待测区 (用模板2检测)", command=lambda: self.set_mode('test_roi_2')).pack(fill="x", pady=2)
         ttk.Button(f, text="🗑️ 清除当前框", command=self.clear_test_boxes).pack(fill="x", pady=5)
-        
+
         ttk.Separator(f).pack(fill="x", pady=10)
-        
+
         ttk.Button(f, text="🔍 开始手动检测", command=self.run_detection).pack(fill="x", pady=15)
 
+    # ================= 调整模式相关 =================
+    def toggle_adjust_mode(self):
+        if not self.engine.preview_results:
+            messagebox.showwarning("警告", "请先生成模板预览！")
+            return
+        if self.adjust_mode:
+            self.exit_adjust_mode()
+        else:
+            self.adjust_mode = True
+            self.draw_mode = None
+            self.temp_rect_id = None
+            self.btn_adjust.config(bg="green", fg="white")
+            self.lbl_status.config(text="调整模式已开启：拖动虚线框或Pin框进行微调。")
+            logger.info("调整模式开启")
+
+    def exit_adjust_mode(self):
+        if self.adjust_mode:
+            self.adjust_mode = False
+            self.btn_adjust.config(bg="#4A4A4A", fg="white")
+            self.lbl_status.config(text="调整模式已关闭。")
+            self.drag_info = None
+            logger.info("调整模式关闭")
+
+    # ================= 相机控制 =================
     def toggle_camera(self):
         if not self.is_live:
             try:
@@ -378,24 +316,25 @@ class ModernUI(tk.Tk):
                 logger.error(f"相机连接异常: {e}")
                 messagebox.showerror("相机连接失败", str(e))
                 return
-                
+
             if not self.cap.isOpened():
                 logger.error("相机连接失败")
                 messagebox.showerror("相机错误", "无法连接到 OPT 相机！\n请检查设备连接或 SDK 驱动是否正常。")
                 return
-                
+
             self.is_live = True
             self.preview_live = True
             self.btn_cam.config(text="关闭相机/恢复实时")
             self.update_camera()
         else:
             if not self.preview_live:
-                logger.info("恢复相机实时预览")
+                logger.info("人工操作: 恢复相机实时预览")
                 self.preview_live = True
                 self.showing_result = False
-                self.lbl_status.config(text="已恢复实时预览")
                 self.engine.detect_results = []
                 self.redraw_overlays()
+                self.lbl_status.config(text="已手动恢复实时预览。等待产品...")
+                self.wait_remove = True
             else:
                 logger.info("关闭相机")
                 self.is_live = False
@@ -408,56 +347,55 @@ class ModernUI(tk.Tk):
             ret, frame = self.cap.read()
             if ret and frame is not None:
                 self.latest_frame = frame
-                
-                if getattr(self, 'showing_result', False) and self.engine.marks:
+
+                if getattr(self, 'wait_remove', False) and self.engine.marks:
                     now = time.time()
                     if now - getattr(self, 'last_move_check_time', 0) >= 0.5:
                         self.last_move_check_time = now
                         matched, _ = self.engine.match_marks(frame, self.var_mark_exp.get())
-                        if not matched: 
-                            logger.info("工件已移出视野，清除结果叠加")
-                            self.showing_result = False
-                            self.engine.detect_results = []
-                            self.redraw_overlays()
-                            self.lbl_status.config(text="工件已移走，画面已清理，等待下一个产品...")
-                            
+                        if not matched:
+                            logger.info("工件已移出视野，清除结果并重置触发状态")
+                            self.wait_remove = False
+
+                            if self.preview_live:
+                                self.showing_result = False
+                                self.engine.detect_results = []
+                                self.redraw_overlays()
+
+                            self.lbl_status.config(text="工件已移走，等待下一个产品...")
+
                             if self.auto_trigger_on:
                                 self.trigger_cooldown = False
 
-                elif self.auto_trigger_on and self.engine.marks and not getattr(self, 'showing_result', False):
+                elif self.auto_trigger_on and self.engine.marks and not getattr(self, 'showing_result', False) and not getattr(self, 'wait_remove', False):
                     now = time.time()
                     if now - self.last_check_time >= 1.0:
                         self.last_check_time = now
-                        
                         if not self.trigger_waiting and not self.trigger_cooldown:
-                            matched, offset = self.engine.match_marks(frame, self.var_mark_exp.get())
+                            matched, _ = self.engine.match_marks(frame, self.var_mark_exp.get())
                             if matched:
-                                logger.info(f"Mark点匹配成功，偏移量：{offset}")
+                                logger.info(f"Mark点匹配成功，准备延迟触发")
                                 self.trigger_waiting = True
                                 delay_ms = int(self.var_delay.get() * 1000)
-                                self.lbl_status.config(text=f"匹配到Mark，偏移 {offset}，延迟 {delay_ms/1000.0}秒后检测...")
-                                self.after(delay_ms, lambda offset=offset: self.do_auto_trigger(offset))
-                
+                                self.lbl_status.config(text=f"匹配到Mark，延迟 {delay_ms/1000.0}秒后检测...")
+                                self.after(delay_ms, self.do_auto_trigger)
+
                 if self.preview_live:
                     self.cv_img = frame.copy()
                     self.canvas.swap_image(self.cv_img)
-                    
+
         self.after(30, self.update_camera)
 
-    def do_auto_trigger(self, initial_offset):
+    def do_auto_trigger(self):
         if not self.auto_trigger_on:
             self.trigger_waiting = False
             return
-            
-        self.capture_image()
+
+        self.capture_image(skip_detect=True)
         if self.cv_img is not None:
-            matched, final_offset = self.engine.match_marks(self.cv_img, self.var_mark_exp.get())
-            offset_to_use = final_offset if matched else initial_offset
-            logger.info(f"执行自动触发检测，最终偏移量: {offset_to_use}")
-            
-            self.run_detection(offset=offset_to_use)
-            self.lbl_status.config(text="检测完成，本次结果已展示。请将当前工件移走以重置任务...")
-            
+            logger.info("执行自动触发检测...")
+            self.run_detection()
+
         self.trigger_waiting = False
         self.trigger_cooldown = True
 
@@ -465,19 +403,20 @@ class ModernUI(tk.Tk):
         if self.latest_frame is None:
             messagebox.showwarning("提示", "当前没有图像，请先加载图片或打开相机")
             return
-            
+
         self.cv_img = self.latest_frame.copy()
-        
+
         if self.sidebar.index("current") == 0:
             if self.is_live: self.preview_live = False
             self.lbl_status.config(text="已手动取图，预览画面已锁定（点击相机按钮恢复）。")
-            
+
         self.canvas.load_image(self.cv_img)
         self.redraw_overlays()
 
         if self.sidebar.index("current") == 1 and not self.auto_trigger_on and not skip_detect:
             self.run_detection()
 
+    # ================= 程序/模板存取 =================
     def save_program(self):
         f = filedialog.asksaveasfilename(defaultextension=".json", title="保存程序", filetypes=[("JSON Files", "*.json")])
         if not f: return
@@ -511,7 +450,7 @@ class ModernUI(tk.Tk):
         try:
             with open(f, 'r', encoding='utf-8') as file:
                 prog_data = json.load(file)
-            
+
             if "templates" in prog_data and "params" in prog_data:
                 p = prog_data["params"]
                 self.s_min.set(p.get("s_min", 80))
@@ -522,16 +461,16 @@ class ModernUI(tk.Tk):
                 self.var_pixel_size.set(p.get("pixel_size", 5.0))
                 self.var_delay.set(p.get("delay", 0.5))
                 self.var_mark_exp.set(p.get("mark_exp", 20))
-                
+
                 save_path = p.get("save_path", "")
                 self.var_save_path.set(save_path)
                 if save_path:
                     self.lbl_save_path.config(foreground="#AAA", text=save_path)
                 else:
                     self.lbl_save_path.config(foreground="red", text="【未设置保存路径】")
-                
+
                 self.test_rois = prog_data.get("test_rois", [])
-                
+
                 self.engine.templates = prog_data["templates"]
                 self.engine.marks = []
                 if 'marks' in self.engine.templates:
@@ -542,7 +481,7 @@ class ModernUI(tk.Tk):
                             'img_cv2': img_cv,
                             'img_b64': m['img_b64']
                         })
-                
+
                 self.mark_boxes = [m['box'] for m in self.engine.marks]
                 self.redraw_overlays()
                 messagebox.showinfo("成功", "程序加载成功，请直接输入任务令与工号进行检测！")
@@ -561,56 +500,15 @@ class ModernUI(tk.Tk):
             self.lbl_save_path.config(foreground="#AAA", text=path)
             logger.info(f"图片自动保存根路径已设置为: {path}")
 
+    # ================= 扫码触发 =================
     def open_sn_dialog(self):
         if not self.test_rois:
             messagebox.showwarning("警告", "请先绘制或加载待测区，再开启扫码检测！")
             return
+        self.sn_dialog.show()
 
-        if self.sn_window and self.sn_window.winfo_exists():
-            self.sn_window.focus_set()
-            return
-
-        self.sn_window = tk.Toplevel(self)
-        self.sn_window.title("SN扫码输入")
-        
-        # --- 恢复上一次拖动的位置 ---
-        if self.sn_window_x is not None and self.sn_window_y is not None:
-            # 兼容负坐标与多屏逻辑 (正坐标需补加号，负坐标自带减号)
-            x_str = f"+{self.sn_window_x}" if self.sn_window_x >= 0 else str(self.sn_window_x)
-            y_str = f"+{self.sn_window_y}" if self.sn_window_y >= 0 else str(self.sn_window_y)
-            self.sn_window.geometry(f"400x130{x_str}{y_str}")
-        else:
-            self.sn_window.geometry("400x130")
-            
-        self.sn_window.attributes("-topmost", True)
-        self.sn_window.transient(self) 
-        
-        # --- 记忆保存：窗口被鼠标直接关闭时 ---
-        def on_sn_close():
-            self.sn_window_x = self.sn_window.winfo_x()
-            self.sn_window_y = self.sn_window.winfo_y()
-            self.sn_window.destroy()
-            self.sn_window = None
-
-        self.sn_window.protocol("WM_DELETE_WINDOW", on_sn_close)
-
-        ttk.Label(self.sn_window, text="请使用扫码枪扫描SN (自动回车触发):", font=("Segoe UI", 11)).pack(pady=10)
-        self.sn_entry = ttk.Entry(self.sn_window, font=("Segoe UI", 14))
-        self.sn_entry.pack(fill="x", padx=20, pady=5)
-        self.sn_entry.focus_set()
-        
-        self.sn_entry.bind('<Return>', self.on_sn_entered)
-
-    def on_sn_entered(self, event):
-        self.current_sn = self.sn_entry.get().strip()
-        
-        # --- 记忆保存：当成功按下回车执行时 ---
-        if self.sn_window:
-            self.sn_window_x = self.sn_window.winfo_x()
-            self.sn_window_y = self.sn_window.winfo_y()
-            self.sn_window.destroy()
-            self.sn_window = None
-            
+    def on_sn_entered(self, sn):
+        self.current_sn = sn
         self.after(100, self.trigger_sn_detection)
 
     def trigger_sn_detection(self):
@@ -623,7 +521,7 @@ class ModernUI(tk.Tk):
         is_ok = self.run_detection()
 
         if is_ok:
-            self.lbl_status.config(text=f"[{self.current_sn}] 检测OK。已恢复实时画面展示结果，挪走产品并扫下一个。")
+            self.lbl_status.config(text=f"[{self.current_sn}] 检测OK。定格展示中，3秒后恢复。")
             self.current_sn = ""
             self.after(500, self.open_sn_dialog)
         else:
@@ -632,85 +530,28 @@ class ModernUI(tk.Tk):
             self.current_sn = ""
             self.after(500, self.open_sn_dialog)
 
-    def save_detection_images(self, is_ok):
-        save_path = self.var_save_path.get()
-        if not save_path or not os.path.exists(save_path):
-            return
-
-        task_order = self.var_task_order.get().strip()
-        if not task_order:
-            task_order = "未命名任务"
-
-        task_dir = os.path.join(save_path, task_order)
-        raw_dir = os.path.join(task_dir, "raw")
-        ok_dir = os.path.join(task_dir, "ok")
-        ng_dir = os.path.join(task_dir, "ng")
-
-        for d in [raw_dir, ok_dir, ng_dir]:
-            os.makedirs(d, exist_ok=True)
-
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        sn_str = getattr(self, 'current_sn', '')
-        file_name = f"{sn_str}_{ts}.jpg" if sn_str else f"{ts}.jpg"
-
-        raw_path = os.path.join(raw_dir, file_name)
-        cv2.imencode('.jpg', self.cv_img)[1].tofile(raw_path)
-
-        res_img = self.cv_img.copy()
-
-        for (x, y, w, h, tid) in self.test_rois:
-            color = (255, 255, 0) if tid == '1' else (255, 0, 255)
-            cv2.rectangle(res_img, (x, y), (x+w, y+h), color, 1)
-            cv2.putText(res_img, f"T{tid}", (x, y-5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)
-
-        for res in self.engine.detect_results:
-            if res['type'] in ['error', 'frame_fail']:
-                bx, by, bw, bh = res['box']
-                cv2.rectangle(res_img, (bx, by), (bx+bw, by+bh), (0, 0, 255), 2)
-                cv2.putText(res_img, "Fail", (bx, by-5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-            elif res['type'] == 'product':
-                fx, fy, fw, fh = res['frame_box']
-                cv2.rectangle(res_img, (fx, fy), (fx+fw, fy+fh), (255, 0, 0), 1)
-                for p in res['pins']:
-                    c = (0, 255, 0) if p['status'] == 'pass' else (0, 0, 255)
-                    px, py, pw, ph = p['pred_box']
-                    cv2.rectangle(res_img, (px, py), (px+pw, py+ph), (0, 255, 255), 1)
-                    if p['actual_box']:
-                        ax, ay, aw, ah = p['actual_box']
-                        cv2.rectangle(res_img, (ax, ay), (ax+aw, ay+ah), c, 2)
-                        cv2.putText(res_img, f"{p['dist']:.1f}um", (ax, ay-5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, c, 1)
-                    else:
-                        cv2.putText(res_img, "Lost", (px, py-5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-
-        target_dir = ok_dir if is_ok else ng_dir
-        res_path = os.path.join(target_dir, file_name)
-        cv2.imencode('.jpg', res_img)[1].tofile(res_path)
-        
-        emp_id = self.var_emp_id.get().strip()
-        logger.info(f"图片自动归档完成 (任务令: {task_order}, 员工号: {emp_id if emp_id else '无'}): {file_name} -> {target_dir}")
-
     def update_task_stats(self, is_ok):
         current_task = self.var_task_order.get().strip()
         if not current_task:
             current_task = "未命名任务"
-            
+
         if current_task != self.stats_task_order:
             self.stats_task_order = current_task
             self.stats_ok_count = 0
             self.stats_ng_count = 0
             self.stats_total_count = 0
-            
+
         self.stats_total_count += 1
         if is_ok:
             self.stats_ok_count += 1
         else:
             self.stats_ng_count += 1
-            
+
         emp_id = self.var_emp_id.get().strip()
         emp_info = f", 测试员工号: {emp_id}" if emp_id else ""
-        
+
         stats_text = f"任务: {self.stats_task_order} | OK: {self.stats_ok_count} | NG: {self.stats_ng_count} | 总计: {self.stats_total_count}"
-        
+
         self.lbl_stats.config(text=stats_text)
         logger.info(f"【测试统计】{stats_text}{emp_info}")
 
@@ -726,6 +567,7 @@ class ModernUI(tk.Tk):
         self.lbl_status.config(text=f"自动触发已{'开启' if state else '关闭'}")
 
     def on_tab_changed(self, e):
+        self.exit_adjust_mode()
         self.draw_mode = None
         self.showing_result = False
         self.engine.detect_results = []
@@ -733,6 +575,8 @@ class ModernUI(tk.Tk):
         self.redraw_overlays()
 
     def set_mode(self, mode):
+        if self.adjust_mode:
+            self.exit_adjust_mode()
         self.draw_mode = mode
         self.lbl_status.config(text=f"当前绘制: {mode}")
 
@@ -755,11 +599,12 @@ class ModernUI(tk.Tk):
         if p:
             logger.info(f"加载标准图: {p}")
             self.cv_img = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
-            self.latest_frame = self.cv_img.copy() 
+            self.latest_frame = self.cv_img.copy()
             self.canvas.load_image(self.cv_img)
             self.clear_tmpl_boxes()
 
     def clear_tmpl_boxes(self):
+        self.exit_adjust_mode()
         self.tmpl_boxes = {'frame_1': [], 'pin_1': [], 'frame_2': [], 'pin_2': []}
         self.mark_boxes = []
         self.engine.preview_results = []
@@ -769,13 +614,15 @@ class ModernUI(tk.Tk):
         if self.cv_img is None: return
         self.var_preview_mode.set(False); self.upd_view()
         params = {
-            "thresh_min": self.s_min.get(), 
-            "thresh_max": self.s_max.get(), 
+            "thresh_min": self.s_min.get(),
+            "thresh_max": self.s_max.get(),
             "area_min": self.s_area.get(),
             "edge_min_len": self.s_edge_min_len.get()
         }
         try:
             msg = self.engine.process_all_templates(self.cv_img, self.tmpl_boxes, params)
+            if self.adjust_mode:
+                self.exit_adjust_mode()
             self.redraw_overlays()
             self.lbl_status.config(text=f"生成成功: {msg}")
         except Exception as e:
@@ -784,11 +631,11 @@ class ModernUI(tk.Tk):
 
     def save_template(self):
         f = filedialog.asksaveasfilename(defaultextension=".json")
-        if f: 
+        if f:
             try:
                 self.engine.save_template(f, self.cv_img, self.mark_boxes)
                 messagebox.showinfo("OK", "保存成功")
-            except Exception as e: 
+            except Exception as e:
                 messagebox.showerror("Err", str(e))
 
     def load_template_file(self, filepath=None):
@@ -808,7 +655,7 @@ class ModernUI(tk.Tk):
                     self.test_rois.append((x, y, w, h, tid))
                 self.redraw_overlays()
                 self.lbl_status.config(text=f"已成功加载模板 {tid} 的用户原始手绘检测框。")
-            elif 'metal_box' in data: 
+            elif 'metal_box' in data:
                 x, y, w, h = data['metal_box']
                 self.test_rois.append((x, y, w, h, tid))
                 self.redraw_overlays()
@@ -828,7 +675,7 @@ class ModernUI(tk.Tk):
 
     def prev_img(self):
         if self.curr_idx > 0: self.curr_idx -= 1; self._load_test_img()
-        
+
     def next_img(self):
         if self.curr_idx < len(self.test_img_list)-1: self.curr_idx += 1; self._load_test_img()
 
@@ -849,34 +696,35 @@ class ModernUI(tk.Tk):
         self.showing_result = False
         self.redraw_overlays()
 
-    def run_detection(self, offset=(0,0)):
+    # ================= 检测主流程 =================
+    def run_detection(self):
         task = self.var_task_order.get().strip()
         emp = self.var_emp_id.get().strip()
         path = self.var_save_path.get().strip()
-        
+
         valid = True
         if not task:
             self.entry_task.config(bg="#FFCCCC")
             valid = False
         else:
             self.entry_task.config(bg="white")
-            
+
         if not emp:
             self.entry_emp.config(bg="#FFCCCC")
             valid = False
         else:
             self.entry_emp.config(bg="white")
-            
+
         if not path:
             self.lbl_save_path.config(foreground="red", text="【未设置保存路径 - 点击上方按钮设置】")
             valid = False
         else:
             self.lbl_save_path.config(foreground="#AAA", text=path)
-            
+
         if not valid:
             if not getattr(self, '_alerted_missing_fields', False):
                 messagebox.showerror("禁止检测", "请先输入任务令、测试员工号，并设置保存路径！\n缺失项已标红提示。")
-                self._alerted_missing_fields = True 
+                self._alerted_missing_fields = True
                 self.after(3000, lambda: setattr(self, '_alerted_missing_fields', False))
             if self.auto_trigger_on:
                 self.var_auto_trigger.set(False)
@@ -885,39 +733,126 @@ class ModernUI(tk.Tk):
 
         if self.cv_img is None or not self.test_rois: return False
         try:
+            # === Mark点图像物理平移校正 ===
+            if self.engine.marks:
+                matched, mark_offset = self.engine.match_marks(self.cv_img, self.var_mark_exp.get())
+                if matched:
+                    dx, dy = mark_offset
+                    logger.info(f"应用Mark点矫正，抵消偏移量: dx={dx}, dy={dy}")
+
+                    M = np.float32([[1, 0, -dx], [0, 1, -dy]])
+                    self.cv_img = cv2.warpAffine(
+                        self.cv_img, M,
+                        (self.cv_img.shape[1], self.cv_img.shape[0]),
+                        borderValue=(255, 255, 255)
+                    )
+                    self.canvas.swap_image(self.cv_img)
+                else:
+                    logger.warning("Mark点匹配失败，使用原始图像直接检测")
+            # ==============================
+
             res = self.engine.detect_batch_process(
-                self.cv_img, 
-                self.test_rois, 
-                dist_thresh=self.var_dist_thresh.get(), 
-                pixel_size=self.var_pixel_size.get(), 
-                offset=offset
+                self.cv_img,
+                self.test_rois,
+                dist_thresh=self.var_dist_thresh.get(),
+                pixel_size=self.var_pixel_size.get(),
+                offset=(0, 0)
             )
             self.redraw_overlays()
+
             ok_cnt = sum(1 for r in res if r['type']=='product' and all(p['status']=='pass' for p in r['pins']))
-            
             is_all_ok = (len(res) > 0 and ok_cnt == len(res))
-            
+
             result_txt = f"检测完成 | 全部OK的产品数: {ok_cnt} / {len(res)}"
             logger.info(result_txt)
-            
-            self.save_detection_images(is_all_ok)
+
+            save_detection_result(
+                self.cv_img,
+                self.test_rois,
+                self.engine.detect_results,
+                is_all_ok,
+                path,
+                task,
+                getattr(self, 'current_sn', ''),
+                emp
+            )
             self.update_task_stats(is_all_ok)
-            
+
+            # ===== 更新 NG 看板（携带任务令/员工号并加密持久化） =====
+            sn = (getattr(self, 'current_sn', '') or '').strip()
+            if sn:
+                if is_all_ok:
+                    self.ng_board.mark_ok(sn)
+                else:
+                    self.ng_board.mark_ng(sn, reason="检测NG", task=task, emp=emp)
+            # =========================================================
+
+            self.wait_remove = True
+            self.last_move_check_time = time.time()
+
             if self.is_live:
-                self.preview_live = True
+                self.preview_live = False
                 self.showing_result = True
-                self.last_move_check_time = time.time()
-                
-            if not getattr(self, 'current_sn', '') and not self.auto_trigger_on:
-                self.lbl_status.config(text=result_txt + " (检测完毕，请将工件移出视野)")
-                
+
+                if is_all_ok:
+                    self.lbl_status.config(text=result_txt + " [OK] 画面已定格，3秒后将自动恢复实时画面...")
+                    self.after(3000, self.resume_live_ok_callback)
+                else:
+                    self.lbl_status.config(text=result_txt + " [NG] 发现不良，画面已永久定格。请人工处理，完毕后点击左侧'恢复实时'！")
+
+            elif not getattr(self, 'current_sn', '') and not self.auto_trigger_on:
+                self.lbl_status.config(text=result_txt + " (离线检测完毕)")
+
             return is_all_ok
         except Exception as e:
             logger.error(f"检测报错: {e}")
             messagebox.showerror("Err", str(e))
             return False
 
+    def resume_live_ok_callback(self):
+        if getattr(self, 'showing_result', False) and not self.preview_live:
+            logger.info("3秒定格结束，自动恢复实时预览 (OK)")
+            self.preview_live = True
+            self.showing_result = False
+            self.engine.detect_results = []
+            self.redraw_overlays()
+            self.lbl_status.config(text="已恢复实时预览，请将当前OK产品移走...")
+
+    # ================= 鼠标事件 =================
     def on_down(self, e):
+        if self.adjust_mode:
+            img_x, img_y = self.canvas.canvas2img(e.x, e.y)
+            for item in self.engine.preview_results:
+                tmpl_id = item['id']
+                pins = item['res']['pins']
+                for idx, pin in enumerate(pins):
+                    x, y, w, h = pin
+                    if x <= img_x <= x + w and y <= img_y <= y + h:
+                        self.drag_info = {
+                            'type': 'pin',
+                            'tmpl_id': tmpl_id,
+                            'pin_idx': idx,
+                            'start_img': (img_x, img_y),
+                            'orig_box': pin,
+                            'orig_vec': self.engine.templates[tmpl_id]['pin_vectors'][idx]['vec']
+                        }
+                        return
+            for item in self.engine.preview_results:
+                tmpl_id = item['id']
+                metal_box = item['res'].get('metal_box')
+                if metal_box:
+                    x, y, w, h = metal_box
+                    if x <= img_x <= x + w and y <= img_y <= y + h:
+                        self.drag_info = {
+                            'type': 'metal',
+                            'tmpl_id': tmpl_id,
+                            'start_img': (img_x, img_y),
+                            'orig_metal': metal_box,
+                            'orig_ref_center': self.engine.templates[tmpl_id]['ref_frame_center']
+                        }
+                        return
+            return
+
         if not self.draw_mode: return
         self.rect_start = self.canvas.canvas2img(e.x, e.y)
         color = "cyan" if "1" in self.draw_mode else "orange"
@@ -925,19 +860,79 @@ class ModernUI(tk.Tk):
         self.temp_rect_id = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline=color, width=2, dash=(2,2), tags="overlay")
 
     def on_drag(self, e):
+        if self.adjust_mode and self.drag_info:
+            img_x, img_y = self.canvas.canvas2img(e.x, e.y)
+            dx = img_x - self.drag_info['start_img'][0]
+            dy = img_y - self.drag_info['start_img'][1]
+
+            if self.drag_info['type'] == 'pin':
+                tmpl_id = self.drag_info['tmpl_id']
+                idx = self.drag_info['pin_idx']
+                orig_box = self.drag_info['orig_box']
+                new_x = orig_box[0] + dx
+                new_y = orig_box[1] + dy
+                new_w, new_h = orig_box[2], orig_box[3]
+
+                for item in self.engine.preview_results:
+                    if item['id'] == tmpl_id:
+                        item['res']['pins'][idx] = (new_x, new_y, new_w, new_h)
+                        break
+
+                ref_center = self.engine.templates[tmpl_id]['ref_frame_center']
+                new_vec = (new_x + new_w/2 - ref_center[0], new_y + new_h/2 - ref_center[1])
+                self.engine.templates[tmpl_id]['pin_vectors'][idx]['vec'] = new_vec
+
+            elif self.drag_info['type'] == 'metal':
+                tmpl_id = self.drag_info['tmpl_id']
+                orig_metal = self.drag_info['orig_metal']
+                new_x = orig_metal[0] + dx
+                new_y = orig_metal[1] + dy
+                new_w, new_h = orig_metal[2], orig_metal[3]
+                new_ref_center = (new_x + new_w/2, new_y + new_h/2)
+
+                for item in self.engine.preview_results:
+                    if item['id'] == tmpl_id:
+                        item['res']['metal_box'] = (new_x, new_y, new_w, new_h)
+                        h_img, w_img = self.cv_img.shape[:2]
+                        min_x, min_y = new_x, new_y
+                        max_x, max_y = new_x + new_w, new_y + new_h
+                        item['res']['dashed_lines'] = [
+                            (min_x, 0, min_x, h_img),
+                            (max_x, 0, max_x, h_img),
+                            (0, min_y, w_img, min_y),
+                            (0, max_y, w_img, max_y)
+                        ]
+                        item['res']['ref_center'] = new_ref_center
+                        for i, vec_data in enumerate(self.engine.templates[tmpl_id]['pin_vectors']):
+                            vx, vy = vec_data['vec']
+                            w_pin, h_pin = vec_data['size']
+                            pin_x = new_ref_center[0] + vx - w_pin/2
+                            pin_y = new_ref_center[1] + vy - h_pin/2
+                            item['res']['pins'][i] = (int(pin_x), int(pin_y), int(w_pin), int(h_pin))
+                        break
+
+                self.engine.templates[tmpl_id]['ref_frame_center'] = new_ref_center
+
+            self.redraw_overlays()
+            return
+
         if self.temp_rect_id:
             x0, y0 = self.canvas.img2canvas(*self.rect_start)
             self.canvas.coords(self.temp_rect_id, x0, y0, e.x, e.y)
 
     def on_up(self, e):
+        if self.adjust_mode and self.drag_info:
+            self.drag_info = None
+            return
+
         if not self.temp_rect_id: return
         self.canvas.delete(self.temp_rect_id); self.temp_rect_id = None
-        
+
         end = self.canvas.canvas2img(e.x, e.y)
         x, y = min(self.rect_start[0], end[0]), min(self.rect_start[1], end[1])
         w, h = abs(end[0]-self.rect_start[0]), abs(end[1]-self.rect_start[1])
         if w<5 or h<5: return
-        
+
         tab = self.sidebar.index("current")
         if tab == 0:
             if self.draw_mode in self.tmpl_boxes:
@@ -948,13 +943,13 @@ class ModernUI(tk.Tk):
         elif tab == 1:
             if self.draw_mode == 'test_roi_1': self.test_rois.append((x, y, w, h, '1'))
             elif self.draw_mode == 'test_roi_2': self.test_rois.append((x, y, w, h, '2'))
-        
+
         self.redraw_overlays()
 
     def redraw_overlays(self, e=None):
         self.canvas.delete("overlay")
         tab = self.sidebar.index("current")
-        
+
         if tab == 0:
             for b in self.tmpl_boxes['frame_1']: self._rect(b, "blue", 1)
             for b in self.tmpl_boxes['pin_1']: self._rect(b, "green", 1)
@@ -963,23 +958,26 @@ class ModernUI(tk.Tk):
             for b in self.mark_boxes:
                 self._rect(b, "purple", 2)
                 self._text(b[0], b[1]-15, "Mark", "purple")
-            
+
             for item in self.engine.preview_results:
                 is_t1 = (item['id'] == '1')
                 col_frame = "magenta" if is_t1 else "cyan"
                 col_pin = "lime" if is_t1 else "gold"
                 res = item['res']
                 for p in res['pins']: self._rect(p, col_pin, 2)
-                for l in res['dashed_lines']: 
+                for l in res['dashed_lines']:
                     p1 = self.canvas.img2canvas(l[0], l[1]); p2 = self.canvas.img2canvas(l[2], l[3])
                     self.canvas.create_line(p1[0], p1[1], p2[0], p2[1], fill=col_frame, dash=(4,4), tags="overlay")
+                metal_box = res.get('metal_box')
+                if metal_box:
+                    self._rect(metal_box, "yellow", 2, dash=(4,4))
 
         elif tab == 1:
             for (x,y,w,h,tid) in self.test_rois:
                 color = "cyan" if tid=='1' else "magenta"
                 self._rect((x,y,w,h), color, 1, dash=(4,4))
                 self._text(x, y, f"T{tid}", color)
-            
+
             for res in self.engine.detect_results:
                 if res['type'] == 'error' or res['type'] == 'frame_fail':
                     self._rect(res['box'], "red", 2)
@@ -1008,6 +1006,7 @@ class ModernUI(tk.Tk):
         logger.info("程序准备退出")
         if hasattr(self, 'cap') and self.cap: self.cap.release()
         self.destroy()
+
 
 if __name__ == "__main__":
     app = ModernUI()
