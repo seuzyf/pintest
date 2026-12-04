@@ -6,6 +6,7 @@ import numpy as np
 import os
 import time
 import json
+import copy
 import logging
 from datetime import datetime
 
@@ -72,6 +73,8 @@ class ModernUI(tk.Tk):
         self.mark_boxes = []
         self.template_img = None          # 模板标准图（绘制/重建Mark时的取图来源）
         self._detect_abort_reason = None  # 本次检测中止原因（区别于NG）
+        self.adjust_selected = None       # 调整模式下双击选中的框 {'type','tmpl_id'[,'pin_idx']}
+        self.adjust_undo_stack = []       # 调整模式编辑撤销栈 (Ctrl+Z)
 
         self.test_img_list = []
         self.curr_idx = -1
@@ -263,6 +266,10 @@ class ModernUI(tk.Tk):
         self.canvas.bind("<ButtonPress-1>", self.on_down)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
+        self.canvas.bind("<Double-Button-1>", self.on_double_click)
+        self.bind('<Delete>', self.on_delete_key)
+        self.bind('<Control-z>', self.on_undo)
+        self.bind('<Escape>', self.on_escape_key)
 
         # ===== NG看板（浮动于视口右上角） =====
         self.ng_board = NGBoard(canvas_wrap, self.config_manager)
@@ -491,7 +498,7 @@ class ModernUI(tk.Tk):
             self.draw_mode = None
             self.temp_rect_id = None
             self.btn_adjust.config(text="🔧 调整模板 (已开启)", bg=THEME["success"], fg="#FFFFFF")
-            self.lbl_status.config(text="调整模式已开启：拖动虚线框或Pin框进行微调。")
+            self.lbl_status.config(text="调整模式已开启：双击选中框（变色）后按住拖动；Del删除Pin框，Ctrl+Z撤销，Esc取消选中。单击不会移动，防止误触。")
             logger.info("调整模式开启")
 
     def exit_adjust_mode(self):
@@ -500,6 +507,7 @@ class ModernUI(tk.Tk):
             self.btn_adjust.config(text="🔧 调整模板 (关闭)", bg=THEME["bg_btn"], fg=THEME["fg_primary"])
             self.lbl_status.config(text="调整模式已关闭。")
             self.drag_info = None
+            self.adjust_selected = None
             logger.info("调整模式关闭")
 
     # ================= 相机控制 =================
@@ -1173,38 +1181,150 @@ class ModernUI(tk.Tk):
             self.lbl_status.config(text="已恢复实时预览，请将当前OK产品移走...")
 
     # ================= 鼠标事件 =================
+    def _hit_test_adjust(self, img_x, img_y):
+        """返回调整模式下光标处的可编辑框(先Pin后基准框)，无则None"""
+        for item in self.engine.preview_results:
+            tmpl_id = item['id']
+            for idx, pin in enumerate(item['res']['pins']):
+                x, y, w, h = pin
+                if x <= img_x <= x + w and y <= img_y <= y + h:
+                    return {'type': 'pin', 'tmpl_id': tmpl_id, 'pin_idx': idx}
+        for item in self.engine.preview_results:
+            metal_box = item['res'].get('metal_box')
+            if metal_box:
+                x, y, w, h = metal_box
+                if x <= img_x <= x + w and y <= img_y <= y + h:
+                    return {'type': 'metal', 'tmpl_id': item['id']}
+        return None
+
+    def _selected_matches(self, hit):
+        s = self.adjust_selected
+        if not s or not hit or s.get('type') != hit.get('type') or s.get('tmpl_id') != hit.get('tmpl_id'):
+            return False
+        if s.get('type') == 'pin':
+            return s.get('pin_idx') == hit.get('pin_idx')
+        return True
+
+    def _focus_in_entry(self):
+        """按键时焦点在输入框/文本框内 → 交由输入框处理，避免误删模板"""
+        try:
+            w = self.focus_get()
+        except Exception:
+            return False
+        return isinstance(w, (tk.Entry, tk.Text, ttk.Entry))
+
+    def _push_adjust_undo(self):
+        """把当前模板状态压入撤销栈(首次真正拖动/删除前调用)"""
+        snap = (copy.deepcopy(self.engine.templates),
+                copy.deepcopy(self.engine.preview_results))
+        self.adjust_undo_stack.append(snap)
+        if len(self.adjust_undo_stack) > 50:
+            del self.adjust_undo_stack[0]
+
+    def on_double_click(self, e):
+        """双击选中框(橙色高亮)；选中后才能拖动，单击不移动，防止误触"""
+        if not self.adjust_mode:
+            return
+        img_x, img_y = self.canvas.canvas2img(e.x, e.y)
+        hit = self._hit_test_adjust(img_x, img_y)
+        self.adjust_selected = hit
+        if hit:
+            if hit['type'] == 'pin':
+                self.lbl_status.config(
+                    text=f"已选中 T{hit['tmpl_id']} Pin#{hit['pin_idx'] + 1}（橙色）：按住拖动 / Del删除 / Ctrl+Z撤销 / Esc取消")
+            else:
+                self.lbl_status.config(text="已选中基准框（橙色）：按住拖动 / Ctrl+Z撤销 / Esc取消（基准框不可删除）")
+        else:
+            self.lbl_status.config(text="未选中任何框")
+        logger.info(f"调整模式双击选中: {hit}")
+        self.redraw_overlays()
+
+    def on_escape_key(self, e=None):
+        if self.adjust_mode and self.adjust_selected:
+            self.adjust_selected = None
+            self.lbl_status.config(text="已取消选中")
+            self.redraw_overlays()
+
+    def on_undo(self, e=None):
+        """Ctrl+Z：撤销上一步模板调整(拖动/删除)"""
+        if self._focus_in_entry():
+            return
+        if not self.adjust_mode:
+            return
+        if not self.adjust_undo_stack:
+            self.lbl_status.config(text="没有可撤销的操作")
+            return
+        templates, previews = self.adjust_undo_stack.pop()
+        self.engine.templates = templates
+        self.engine.preview_results = previews
+        self.adjust_selected = None
+        self.drag_info = None
+        self.lbl_status.config(text="已撤销上一步操作（再按 Ctrl+Z 继续回退）")
+        logger.info("调整模式撤销一步")
+        self.redraw_overlays()
+
+    def on_delete_key(self, e=None):
+        """Del：删除选中的Pin框(基准框不可删)"""
+        if self._focus_in_entry():
+            return
+        if not self.adjust_mode or not self.adjust_selected:
+            return
+        sel = self.adjust_selected
+        if sel.get('type') != 'pin':
+            self.lbl_status.config(text="基准框不可删除（如需修改请退出调整模式重新生成模板）")
+            return
+        self._push_adjust_undo()
+        tid, idx = sel['tmpl_id'], sel['pin_idx']
+        for item in self.engine.preview_results:
+            if item['id'] == tid:
+                if idx < len(item['res']['pins']):
+                    item['res']['pins'].pop(idx)
+                break
+        tdata = self.engine.templates.get(tid)
+        if tdata and idx < len(tdata.get('pin_vectors', [])):
+            tdata['pin_vectors'].pop(idx)
+        self.adjust_selected = None
+        self.lbl_status.config(text=f"已删除 T{tid} Pin#{idx + 1}（Ctrl+Z 可撤销）")
+        logger.info(f"调整模式删除Pin: T{tid} #{idx + 1}")
+        self.redraw_overlays()
+
     def on_down(self, e):
         if self.adjust_mode:
             img_x, img_y = self.canvas.canvas2img(e.x, e.y)
-            for item in self.engine.preview_results:
-                tmpl_id = item['id']
-                pins = item['res']['pins']
-                for idx, pin in enumerate(pins):
-                    x, y, w, h = pin
-                    if x <= img_x <= x + w and y <= img_y <= y + h:
-                        self.drag_info = {
-                            'type': 'pin',
-                            'tmpl_id': tmpl_id,
-                            'pin_idx': idx,
-                            'start_img': (img_x, img_y),
-                            'orig_box': pin,
-                            'orig_vec': self.engine.templates[tmpl_id]['pin_vectors'][idx]['vec']
-                        }
-                        return
-            for item in self.engine.preview_results:
-                tmpl_id = item['id']
-                metal_box = item['res'].get('metal_box')
-                if metal_box:
-                    x, y, w, h = metal_box
-                    if x <= img_x <= x + w and y <= img_y <= y + h:
-                        self.drag_info = {
-                            'type': 'metal',
-                            'tmpl_id': tmpl_id,
-                            'start_img': (img_x, img_y),
-                            'orig_metal': metal_box,
-                            'orig_ref_center': self.engine.templates[tmpl_id]['ref_frame_center']
-                        }
-                        return
+            hit = self._hit_test_adjust(img_x, img_y)
+            # 只有双击选中后的框才能拖动；单击不移动，防止误触
+            if hit and self._selected_matches(hit):
+                self.drag_info = {
+                    'type': hit['type'],
+                    'tmpl_id': hit['tmpl_id'],
+                    'start_img': (img_x, img_y),
+                    'undo_pending': True,  # 首次真正移动时才压撤销栈
+                }
+                if hit['type'] == 'pin':
+                    idx = hit['pin_idx']
+                    self.drag_info['pin_idx'] = idx
+                    for item in self.engine.preview_results:
+                        if item['id'] == hit['tmpl_id']:
+                            self.drag_info['orig_box'] = item['res']['pins'][idx]
+                            break
+                    self.drag_info['orig_vec'] = self.engine.templates[hit['tmpl_id']]['pin_vectors'][idx]['vec']
+                else:
+                    for item in self.engine.preview_results:
+                        if item['id'] == hit['tmpl_id']:
+                            self.drag_info['orig_metal'] = item['res'].get('metal_box')
+                            break
+                    self.drag_info['orig_ref_center'] = self.engine.templates[hit['tmpl_id']]['ref_frame_center']
+                return
+            if hit:
+                self.lbl_status.config(text="请先双击选中该框（变色）再拖动 —— 防止误触")
+                self.drag_info = None
+                return
+            # 点击空白处：取消选中
+            if self.adjust_selected:
+                self.adjust_selected = None
+                self.lbl_status.config(text="已取消选中")
+                self.redraw_overlays()
+            self.drag_info = None
             return
 
         if not self.draw_mode: return
@@ -1215,6 +1335,8 @@ class ModernUI(tk.Tk):
 
     def on_drag(self, e):
         if self.adjust_mode and self.drag_info:
+            if self.drag_info.pop('undo_pending', False):
+                self._push_adjust_undo()  # 首次真正移动时才记录，避免空按污染撤销栈
             img_x, img_y = self.canvas.canvas2img(e.x, e.y)
             dx = img_x - self.drag_info['start_img'][0]
             dy = img_y - self.drag_info['start_img'][1]
@@ -1320,13 +1442,23 @@ class ModernUI(tk.Tk):
                 col_frame = "magenta" if is_t1 else "cyan"
                 col_pin = "lime" if is_t1 else "gold"
                 res = item['res']
-                for p in res['pins']: self._rect(p, col_pin, 2)
+                sel = self.adjust_selected
+                for idx, p in enumerate(res['pins']):
+                    if sel and sel.get('type') == 'pin' and sel.get('tmpl_id') == item['id'] and sel.get('pin_idx') == idx:
+                        self._rect(p, "#FF8C00", 3)  # 选中：橙色高亮
+                        self._text(p[0], p[1] - 15, "已选中", "#FF8C00")
+                    else:
+                        self._rect(p, col_pin, 2)
                 for l in res['dashed_lines']:
                     p1 = self.canvas.img2canvas(l[0], l[1]); p2 = self.canvas.img2canvas(l[2], l[3])
                     self.canvas.create_line(p1[0], p1[1], p2[0], p2[1], fill=col_frame, dash=(4,4), tags="overlay")
                 metal_box = res.get('metal_box')
                 if metal_box:
-                    self._rect(metal_box, "yellow", 2, dash=(4,4))
+                    if sel and sel.get('type') == 'metal' and sel.get('tmpl_id') == item['id']:
+                        self._rect(metal_box, "#FF8C00", 3, dash=(4,4))  # 选中：橙色高亮
+                        self._text(metal_box[0], metal_box[1] - 15, "已选中", "#FF8C00")
+                    else:
+                        self._rect(metal_box, "yellow", 2, dash=(4,4))
 
         elif tab == 1:
             for (x,y,w,h,tid) in self.test_rois:
