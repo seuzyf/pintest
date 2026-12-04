@@ -24,7 +24,10 @@ logger = logging.getLogger("MainUI")
 # 引入已解耦的模块
 from camera_manager import OptCamera
 from vision_engine import VisionEngine
-from ui_components import ScrollableFrame, ZoomableCanvas, SNInputDialog
+from ui_components import (
+    THEME, apply_dark_theme, make_styled_scale,
+    ScrollableFrame, ZoomableCanvas, SNInputDialog, ScreenLockOverlay
+)
 from utils import save_detection_result
 # ========= 新增引入 =========
 from config_manager import ConfigManager
@@ -33,13 +36,16 @@ from ng_board import NGBoard
 
 
 class ModernUI(tk.Tk):
+    MAX_NG_LOCK_COUNT = 3
+
     def __init__(self):
         super().__init__()
         self.engine = VisionEngine()
         logger.info("启动应用，引擎模块已加载")
-        self.title("Pin针偏位度检测(OPT)")
-        self.geometry("1400x950")
-        self.configure(bg="#2E2E2E")
+        self.title("Pin 针偏位度视觉检测系统 · OPT AOI")
+        self.geometry("1440x920")
+        self.minsize(1200, 760)
+        self.configure(bg=THEME["bg_root"])
         self._init_styles()
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -90,6 +96,11 @@ class ModernUI(tk.Tk):
         self.adjust_mode = False
         self.drag_info = None
 
+        # ===== 锁定机制状态变量 =====
+        self.is_locked = False
+        self.lock_overlay = None
+        self._last_sn_ng_count = 0
+
         # ===== 新增：配置管理器（先于 _init_layout 初始化） =====
         self.config_manager = ConfigManager()
 
@@ -97,35 +108,138 @@ class ModernUI(tk.Tk):
         self.canvas.bind("<<ViewChanged>>", self.redraw_overlays)
         self.bind('<Return>', self.capture_image)
 
+        # 启动时恢复未解除的锁定状态（防止重启程序绕过锁定）
+        saved_lock = self.ng_board.records.get_lock_state()
+        if saved_lock:
+            self.after(50, lambda info=saved_lock: self.lock_interface(info, persist=False))
+
     def _init_styles(self):
-        self.style = ttk.Style()
-        self.style.theme_use('clam')
-        self.style.configure("TFrame", background="#2E2E2E")
-        self.style.configure("TLabel", background="#2E2E2E", foreground="white")
-        self.style.configure("TButton", background="#4A4A4A", foreground="white")
-        self.style.configure("TNotebook", background="#2E2E2E", borderwidth=0)
-        self.style.configure("TLabelframe", background="#2E2E2E", foreground="white")
-        self.style.configure("TLabelframe.Label", background="#2E2E2E", foreground="#AAA")
+        self.style = apply_dark_theme(self)
+
+    def _update_mode_badge(self, text, fg, bg):
+        if hasattr(self, "lbl_mode_badge"):
+            self.lbl_mode_badge.config(text=text, fg=fg, bg=bg)
 
     def _init_layout(self):
-        sidebar_container = ttk.Frame(self, width=320)
-        sidebar_container.pack(side="left", fill="y", padx=5, pady=5)
+        ff = THEME["font_family"]
 
-        cam_frame = ttk.LabelFrame(sidebar_container, text="📷 相机控制")
-        cam_frame.pack(side="top", fill="x", pady=(0, 10))
-        self.btn_cam = ttk.Button(cam_frame, text="打开相机", command=self.toggle_camera)
-        self.btn_cam.pack(fill="x", padx=5, pady=2)
-        ttk.Button(cam_frame, text="手动取图 (Enter)", command=self.capture_image).pack(fill="x", padx=5, pady=2)
+        # ===== 顶部工业标题状态栏 =====
+        topbar = tk.Frame(self, bg=THEME["bg_topbar"], height=50)
+        topbar.pack(side="top", fill="x")
+        topbar.pack_propagate(False)
+
+        title_wrap = tk.Frame(topbar, bg=THEME["bg_topbar"])
+        title_wrap.pack(side="left", padx=16, pady=8)
+
+        tk.Label(
+            title_wrap,
+            text="PIN 偏位度视觉检测",
+            bg=THEME["bg_topbar"],
+            fg=THEME["fg_primary"],
+            font=(ff, 13, "bold"),
+        ).pack(side="left")
+
+        tk.Label(
+            title_wrap,
+            text="OPT AOI",
+            bg="#1E3A8A",
+            fg="#93C5FD",
+            font=(THEME["font_mono"], 8, "bold"),
+            padx=7,
+            pady=2,
+        ).pack(side="left", padx=(10, 0))
+
+        self.lbl_mode_badge = tk.Label(
+            topbar,
+            text="● 相机未连接",
+            bg="#262C38",
+            fg=THEME["fg_secondary"],
+            font=(ff, 9, "bold"),
+            padx=10,
+            pady=3,
+        )
+        self.lbl_mode_badge.pack(side="left", padx=12)
+
+        # 右侧统计胶囊
+        stats_pills = tk.Frame(topbar, bg=THEME["bg_topbar"])
+        stats_pills.pack(side="right", padx=16)
+
+        self.lbl_pill_ok = tk.Label(
+            stats_pills, text="OK 0", bg=THEME["success_bg"], fg="#34D399",
+            font=(THEME["font_mono"], 9, "bold"), padx=10, pady=3
+        )
+        self.lbl_pill_ok.pack(side="left", padx=4)
+
+        self.lbl_pill_ng = tk.Label(
+            stats_pills, text="NG 0", bg=THEME["danger_bg"], fg="#F87171",
+            font=(THEME["font_mono"], 9, "bold"), padx=10, pady=3
+        )
+        self.lbl_pill_ng.pack(side="left", padx=4)
+
+        self.lbl_pill_total = tk.Label(
+            stats_pills, text="总计 0", bg=THEME["bg_card"], fg=THEME["fg_primary"],
+            font=(THEME["font_mono"], 9, "bold"), padx=10, pady=3
+        )
+        self.lbl_pill_total.pack(side="left", padx=4)
+
+        tk.Frame(self, bg=THEME["border"], height=1).pack(side="top", fill="x")
+
+        # ===== 底部状态栏 =====
+        tk.Frame(self, bg=THEME["border"], height=1).pack(side="bottom", fill="x")
+        self.status_bar_frame = tk.Frame(self, bg=THEME["bg_topbar"], height=34)
+        self.status_bar_frame.pack(side="bottom", fill="x")
+        self.status_bar_frame.pack_propagate(False)
+
+        self.lbl_status = tk.Label(
+            self.status_bar_frame,
+            text="● 就绪",
+            bg=THEME["bg_topbar"],
+            fg=THEME["fg_primary"],
+            font=(ff, 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_status.pack(side="left", fill="x", expand=True, padx=14)
+
+        self.lbl_stats = tk.Label(
+            self.status_bar_frame,
+            text="统计: 暂无数据",
+            bg=THEME["bg_topbar"],
+            fg="#34D399",
+            font=(THEME["font_mono"], 9, "bold"),
+        )
+        self.lbl_stats.pack(side="right", padx=14)
+
+        # ===== 主工作区 =====
+        workspace = tk.Frame(self, bg=THEME["bg_root"])
+        workspace.pack(side="top", fill="both", expand=True)
+
+        sidebar_container = tk.Frame(
+            workspace,
+            bg=THEME["bg_sidebar"],
+            width=345,
+            highlightthickness=1,
+            highlightbackground=THEME["border"],
+        )
+        sidebar_container.pack(side="left", fill="y", padx=(8, 4), pady=8)
+        sidebar_container.pack_propagate(False)
+
+        cam_frame = ttk.LabelFrame(sidebar_container, text=" 📷 相机控制 ")
+        cam_frame.pack(side="top", fill="x", padx=8, pady=(8, 6))
+        cam_btn_row = tk.Frame(cam_frame, bg=THEME["bg_card"])
+        cam_btn_row.pack(fill="x", padx=6, pady=6)
+        self.btn_cam = ttk.Button(cam_btn_row, text="打开相机", style="Primary.TButton", command=self.toggle_camera)
+        self.btn_cam.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(cam_btn_row, text="手动取图 (Enter)", command=self.capture_image).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
         self.sidebar = ttk.Notebook(sidebar_container)
-        self.sidebar.pack(fill="both", expand=True)
+        self.sidebar.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
         self.tab_template = ScrollableFrame(self.sidebar)
-        self.sidebar.add(self.tab_template, text="1. 双模板制作")
+        self.sidebar.add(self.tab_template, text=" 1. 双模板制作 ")
         self._init_tab_template(self.tab_template.scrollable_frame)
 
         self.tab_detect = ScrollableFrame(self.sidebar)
-        self.sidebar.add(self.tab_detect, text="2. 批量检测")
+        self.sidebar.add(self.tab_detect, text=" 2. 批量检测 ")
         self._init_tab_detect(self.tab_detect.scrollable_frame)
 
         self.sidebar.bind("<<NotebookTabChanged>>", self.on_tab_changed)
@@ -133,155 +247,235 @@ class ModernUI(tk.Tk):
         self.after(100, lambda: self.tab_template.update_scroll_bindings())
         self.after(100, lambda: self.tab_detect.update_scroll_bindings())
 
-        self.status_bar_frame = ttk.Frame(self)
-        self.status_bar_frame.pack(side="bottom", fill="x", padx=10, pady=5)
+        # 右侧图像视口容器
+        canvas_wrap = tk.Frame(
+            workspace,
+            bg=THEME["bg_canvas"],
+            highlightthickness=1,
+            highlightbackground=THEME["border"],
+        )
+        canvas_wrap.pack(side="right", fill="both", expand=True, padx=(4, 8), pady=8)
 
-        self.lbl_status = ttk.Label(self.status_bar_frame, text="就绪", wraplength=800, font=("Segoe UI", 11, "bold"))
-        self.lbl_status.pack(side="left", fill="x", expand=True)
-
-        self.lbl_stats = ttk.Label(self.status_bar_frame, text="统计: 暂无数据", font=("Segoe UI", 11, "bold"), foreground="#4CAF50")
-        self.lbl_stats.pack(side="right", padx=(10, 0))
-
-        self.canvas = ZoomableCanvas(self, bg="#1E1E1E")
-        self.canvas.pack(side="right", fill="both", expand=True)
+        self.canvas = ZoomableCanvas(canvas_wrap, bg=THEME["bg_canvas"])
+        self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<ButtonPress-1>", self.on_down)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
 
-        # ===== 新增：NG看板（浮动于右上角） =====
-        self.ng_board = NGBoard(self, self.config_manager)
-        self.ng_board.place(relx=1.0, rely=0.0, anchor="ne", x=-10, y=10)
-        logger.info("NG看板已就绪（默认密码 %s，可通过右键管理员按钮修改）",
-                    ConfigManager.DEFAULT_PASSWORD)
+        # ===== NG看板（浮动于视口右上角） =====
+        self.ng_board = NGBoard(canvas_wrap, self.config_manager)
+        self.ng_board.place(relx=1.0, rely=0.0, anchor="ne", x=-12, y=12)
+        logger.info("NG看板已就绪（可通过右键管理员按钮修改管理员密码）")
 
     def _init_tab_template(self, p):
-        f = ttk.Frame(p); f.pack(fill="x", padx=10, pady=10)
-        ttk.Button(f, text="📂 加载标准图", command=self.load_img_template).pack(fill="x")
-        ttk.Separator(f).pack(fill="x", pady=10)
+        f = ttk.Frame(p)
+        f.pack(fill="x", padx=8, pady=8)
 
-        lf1 = ttk.LabelFrame(f, text=" 模板 1 (蓝色/绿色) "); lf1.pack(fill="x", pady=5)
-        ttk.Button(lf1, text="🖊️ 画基准框 [1]", command=lambda: self.set_mode('frame_1')).pack(fill="x", pady=2)
-        ttk.Button(lf1, text="🖊️ 画Pin区域 [1]", command=lambda: self.set_mode('pin_1')).pack(fill="x", pady=2)
+        ttk.Button(f, text="📂 加载标准图", style="Primary.TButton", command=self.load_img_template).pack(fill="x", pady=(0, 6))
 
-        lf2 = ttk.LabelFrame(f, text=" 模板 2 (橙色/黄色) "); lf2.pack(fill="x", pady=5)
-        ttk.Button(lf2, text="🖊️ 画基准框 [2]", command=lambda: self.set_mode('frame_2')).pack(fill="x", pady=2)
-        ttk.Button(lf2, text="🖊️ 画Pin区域 [2]", command=lambda: self.set_mode('pin_2')).pack(fill="x", pady=2)
+        lf1 = ttk.LabelFrame(f, text=" 模板 1 (蓝/绿) ")
+        lf1.pack(fill="x", pady=4)
+        row1 = tk.Frame(lf1, bg=THEME["bg_card"])
+        row1.pack(fill="x", padx=6, pady=6)
+        ttk.Button(row1, text="🖊️ 基准框 [1]", command=lambda: self.set_mode('frame_1')).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(row1, text="🖊️ Pin区 [1]", command=lambda: self.set_mode('pin_1')).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        lf3 = ttk.LabelFrame(f, text=" 定位与矫正 (Mark点) "); lf3.pack(fill="x", pady=5)
-        ttk.Button(lf3, text="🖊️ 绘制Mark点", command=lambda: self.set_mode('mark')).pack(fill="x", pady=2)
-        ttk.Button(lf3, text="🗑️ 删除上一个Mark", command=self.delete_last_mark).pack(fill="x", pady=2)
+        lf2 = ttk.LabelFrame(f, text=" 模板 2 (橙/黄) ")
+        lf2.pack(fill="x", pady=4)
+        row2 = tk.Frame(lf2, bg=THEME["bg_card"])
+        row2.pack(fill="x", padx=6, pady=6)
+        ttk.Button(row2, text="🖊️ 基准框 [2]", command=lambda: self.set_mode('frame_2')).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(row2, text="🖊️ Pin区 [2]", command=lambda: self.set_mode('pin_2')).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        ttk.Button(f, text="🗑️ 清除所有画框", command=self.clear_tmpl_boxes).pack(fill="x", pady=10)
+        lf3 = ttk.LabelFrame(f, text=" 定位矫正 (Mark点) ")
+        lf3.pack(fill="x", pady=4)
+        row3 = tk.Frame(lf3, bg=THEME["bg_card"])
+        row3.pack(fill="x", padx=6, pady=6)
+        ttk.Button(row3, text="🖊️ 绘制Mark", command=lambda: self.set_mode('mark')).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(row3, text="🗑️ 撤销Mark", style="Danger.TButton", command=self.delete_last_mark).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        ttk.Label(f, text="参数设置:").pack(anchor="w")
-        self.s_min = tk.Scale(f, from_=0, to=255, orient="h", label="Min Thresh", bg="#2E2E2E", fg="white", command=self.upd_view); self.s_min.set(80); self.s_min.pack(fill="x")
-        self.s_max = tk.Scale(f, from_=0, to=255, orient="h", label="Max Thresh", bg="#2E2E2E", fg="white", command=self.upd_view); self.s_max.set(255); self.s_max.pack(fill="x")
-        self.s_area = tk.Scale(f, from_=1, to=100, orient="h", label="Min Area", bg="#2E2E2E", fg="white"); self.s_area.set(10); self.s_area.pack(fill="x")
+        ttk.Button(f, text="🗑️ 清除所有画框", style="Danger.TButton", command=self.clear_tmpl_boxes).pack(fill="x", pady=(6, 8))
 
-        self.s_edge_min_len = tk.Scale(f, from_=1, to=200, orient="h", label="找边最小连续限制 (像素数)", bg="#2E2E2E", fg="white", command=self.upd_view)
+        param_card = ttk.LabelFrame(f, text=" 阈值与算法参数 ")
+        param_card.pack(fill="x", pady=4)
+        pc = tk.Frame(param_card, bg=THEME["bg_card"])
+        pc.pack(fill="x", padx=8, pady=6)
+
+        self.s_min = make_styled_scale(pc, from_=0, to=255, label="Min Thresh", command=self.upd_view)
+        self.s_min.set(80)
+        self.s_min.pack(fill="x", pady=2)
+
+        self.s_max = make_styled_scale(pc, from_=0, to=255, label="Max Thresh", command=self.upd_view)
+        self.s_max.set(255)
+        self.s_max.pack(fill="x", pady=2)
+
+        self.s_area = make_styled_scale(pc, from_=1, to=100, label="Min Area")
+        self.s_area.set(10)
+        self.s_area.pack(fill="x", pady=2)
+
+        self.s_edge_min_len = make_styled_scale(pc, from_=1, to=200, label="找边最小连续限制 (px)", command=self.upd_view)
         self.s_edge_min_len.set(20)
-        self.s_edge_min_len.pack(fill="x")
+        self.s_edge_min_len.pack(fill="x", pady=2)
 
-        param_f = ttk.Frame(f)
-        param_f.pack(fill="x", pady=5)
+        param_f = tk.Frame(pc, bg=THEME["bg_card"])
+        param_f.pack(fill="x", pady=(6, 4))
 
-        dist_f = ttk.Frame(param_f)
-        dist_f.pack(side="left", padx=(0, 10))
-        ttk.Label(dist_f, text="偏移合格阈值(um):").pack(side="left")
-        ttk.Entry(dist_f, textvariable=self.var_dist_thresh, width=6).pack(side="left", padx=(2,0))
+        dist_f = tk.Frame(param_f, bg=THEME["bg_card"])
+        dist_f.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        ttk.Label(dist_f, text="偏移阈值(um):", style="Muted.TLabel").pack(anchor="w")
+        ttk.Entry(dist_f, textvariable=self.var_dist_thresh, width=8).pack(fill="x", pady=(2, 0))
 
-        px_f = ttk.Frame(param_f)
-        px_f.pack(side="left")
-        ttk.Label(px_f, text="单像素距离(um):").pack(side="left")
-        ttk.Entry(px_f, textvariable=self.var_pixel_size, width=6).pack(side="left", padx=(2,0))
+        px_f = tk.Frame(param_f, bg=THEME["bg_card"])
+        px_f.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        ttk.Label(px_f, text="单像素(um):", style="Muted.TLabel").pack(anchor="w")
+        ttk.Entry(px_f, textvariable=self.var_pixel_size, width=8).pack(fill="x", pady=(2, 0))
 
-        ttk.Checkbutton(f, text="二值化预览", variable=self.var_preview_mode, command=self.upd_view).pack(fill="x", pady=5)
-        ttk.Button(f, text="⚡ 生成双模板预览", command=self.analyze_template).pack(fill="x", pady=5)
+        ttk.Checkbutton(pc, text="开启二值化预览", variable=self.var_preview_mode, command=self.upd_view).pack(fill="x", pady=(6, 2))
+
+        ttk.Button(f, text="⚡ 生成双模板预览", style="Primary.TButton", command=self.analyze_template).pack(fill="x", pady=(8, 4))
 
         self.btn_adjust = tk.Button(
-            f, text="调整模板", command=self.toggle_adjust_mode,
-            bg="#4A4A4A", fg="white", relief="flat", padx=5, pady=2,
-            font=("Segoe UI", 10)
+            f,
+            text="🔧 调整模板 (关闭)",
+            command=self.toggle_adjust_mode,
+            bg=THEME["bg_btn"],
+            fg=THEME["fg_primary"],
+            activebackground=THEME["bg_btn_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=8,
+            pady=6,
+            cursor="hand2",
+            font=(THEME["font_family"], 9, "bold"),
         )
-        self.btn_adjust.pack(fill="x", pady=5)
+        self.btn_adjust.pack(fill="x", pady=4)
 
-        ttk.Button(f, text="💾 保存基础模板文件", command=self.save_template).pack(fill="x", pady=5)
+        ttk.Button(f, text="💾 保存基础模板文件", command=self.save_template).pack(fill="x", pady=(4, 6))
 
     def _init_tab_detect(self, p):
-        f = ttk.Frame(p); f.pack(fill="x", padx=10, pady=10)
+        f = ttk.Frame(p)
+        f.pack(fill="x", padx=8, pady=8)
 
-        prog_f = ttk.Frame(f)
-        prog_f.pack(fill="x", pady=(0, 10))
-        ttk.Button(prog_f, text="📂 加载程序", command=self.load_program).pack(side="left", fill="x", expand=True, padx=(0, 2))
-        ttk.Button(prog_f, text="💾 保存程序", command=self.save_program).pack(side="left", fill="x", expand=True, padx=(2, 0))
+        # 程序与文件卡片
+        file_lf = ttk.LabelFrame(f, text=" 程序与样本加载 ")
+        file_lf.pack(fill="x", pady=(0, 6))
+        fc = tk.Frame(file_lf, bg=THEME["bg_card"])
+        fc.pack(fill="x", padx=6, pady=6)
 
-        ttk.Separator(f).pack(fill="x", pady=5)
+        prog_f = tk.Frame(fc, bg=THEME["bg_card"])
+        prog_f.pack(fill="x", pady=(0, 4))
+        ttk.Button(prog_f, text="📂 加载程序", style="Primary.TButton", command=self.load_program).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(prog_f, text="💾 保存程序", command=self.save_program).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        ttk.Button(f, text="📂 加载模板文件", command=self.load_template_file).pack(fill="x")
-        ttk.Button(f, text="📂 加载测试文件夹", command=self.load_test_folder).pack(fill="x", pady=5)
+        tpl_f = tk.Frame(fc, bg=THEME["bg_card"])
+        tpl_f.pack(fill="x", pady=(0, 4))
+        ttk.Button(tpl_f, text="📂 模板文件", command=self.load_template_file).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(tpl_f, text="📂 测试文件夹", command=self.load_test_folder).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        nav = ttk.Frame(f); nav.pack(fill="x")
-        ttk.Button(nav, text="< 上张", width=8, command=self.prev_img).pack(side="left")
-        self.lbl_idx = ttk.Label(nav, text="0/0"); self.lbl_idx.pack(side="left", expand=True)
-        ttk.Button(nav, text="下张 >", width=8, command=self.next_img).pack(side="right")
+        nav = tk.Frame(fc, bg=THEME["bg_card"])
+        nav.pack(fill="x", pady=(2, 0))
+        ttk.Button(nav, text="◀ 上张", width=7, command=self.prev_img).pack(side="left")
+        self.lbl_idx = tk.Label(nav, text="0 / 0", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=(THEME["font_mono"], 9, "bold"))
+        self.lbl_idx.pack(side="left", expand=True)
+        ttk.Button(nav, text="下张 ▶", width=7, command=self.next_img).pack(side="right")
 
-        ttk.Separator(f).pack(fill="x", pady=10)
-
-        path_lf = ttk.LabelFrame(f, text=" 检测数据存储设置 ")
+        # 数据存储卡片
+        path_lf = ttk.LabelFrame(f, text=" 任务与归档设置 ")
         path_lf.pack(fill="x", pady=5)
+        pc = tk.Frame(path_lf, bg=THEME["bg_card"])
+        pc.pack(fill="x", padx=6, pady=6)
 
-        task_emp_frame = ttk.Frame(path_lf)
-        task_emp_frame.pack(fill="x", padx=5, pady=(5, 2))
+        task_emp_frame = tk.Frame(pc, bg=THEME["bg_card"])
+        task_emp_frame.pack(fill="x", pady=(0, 6))
 
-        ttk.Label(task_emp_frame, text="任务令:").pack(side="left")
-        self.entry_task = tk.Entry(task_emp_frame, textvariable=self.var_task_order, width=12, font=("Segoe UI", 10))
-        self.entry_task.pack(side="left", padx=(2, 10))
+        t_box = tk.Frame(task_emp_frame, bg=THEME["bg_card"])
+        t_box.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ttk.Label(t_box, text="任务令:", style="Muted.TLabel").pack(anchor="w")
+        self.entry_task = tk.Entry(
+            t_box, textvariable=self.var_task_order,
+            bg=THEME["bg_input"], fg=THEME["fg_primary"], insertbackground=THEME["fg_primary"],
+            relief="flat", highlightthickness=1, highlightbackground=THEME["border_light"],
+            highlightcolor=THEME["primary_hover"], font=(THEME["font_mono"], 10)
+        )
+        self.entry_task.pack(fill="x", ipady=3, pady=(2, 0))
 
-        ttk.Label(task_emp_frame, text="测试员工号:").pack(side="left")
-        self.entry_emp = tk.Entry(task_emp_frame, textvariable=self.var_emp_id, width=10, font=("Segoe UI", 10))
-        self.entry_emp.pack(side="left", padx=(2, 0))
+        e_box = tk.Frame(task_emp_frame, bg=THEME["bg_card"])
+        e_box.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ttk.Label(e_box, text="测试员工号:", style="Muted.TLabel").pack(anchor="w")
+        self.entry_emp = tk.Entry(
+            e_box, textvariable=self.var_emp_id,
+            bg=THEME["bg_input"], fg=THEME["fg_primary"], insertbackground=THEME["fg_primary"],
+            relief="flat", highlightthickness=1, highlightbackground=THEME["border_light"],
+            highlightcolor=THEME["primary_hover"], font=(THEME["font_mono"], 10)
+        )
+        self.entry_emp.pack(fill="x", ipady=3, pady=(2, 0))
 
-        ttk.Button(path_lf, text="📁 设置根保存路径", command=self.select_save_path).pack(fill="x", padx=5, pady=2)
+        ttk.Button(pc, text="📁 设置根保存路径", command=self.select_save_path).pack(fill="x", pady=(0, 4))
 
-        self.lbl_save_path = ttk.Label(path_lf, text="【未设置保存路径】", foreground="red")
+        self.lbl_save_path = tk.Label(
+            pc,
+            text="【未设置保存路径】",
+            bg=THEME["bg_card"],
+            fg="#F87171",
+            font=(THEME["font_family"], 8),
+            anchor="w",
+            wraplength=280,
+            justify="left",
+        )
         if self.var_save_path.get():
-            self.lbl_save_path.config(text=self.var_save_path.get(), foreground="#AAA")
-        self.lbl_save_path.pack(fill="x", padx=5, pady=(0,5))
+            self.lbl_save_path.config(text=self.var_save_path.get(), fg=THEME["fg_secondary"])
+        self.lbl_save_path.pack(fill="x")
 
+        # 扫码触发卡片
         sn_lf = ttk.LabelFrame(f, text=" 扫码触发检测 (SN输入) ")
         sn_lf.pack(fill="x", pady=5)
-        ttk.Button(sn_lf, text="🔍 扫码枪输入 SN (弹窗)", command=self.open_sn_dialog).pack(fill="x", padx=5, pady=5)
+        sc = tk.Frame(sn_lf, bg=THEME["bg_card"])
+        sc.pack(fill="x", padx=6, pady=6)
+        ttk.Button(sc, text="🔍 扫码枪输入 SN (弹窗)", style="Primary.TButton", command=self.open_sn_dialog).pack(fill="x")
+        tk.Label(
+            sc,
+            text=f"安全规则：同一 SN 连续 {self.MAX_NG_LOCK_COUNT} 次 NG 自动锁定界面",
+            bg=THEME["bg_card"],
+            fg=THEME["fg_muted"],
+            font=(THEME["font_family"], 8),
+            anchor="w",
+        ).pack(fill="x", pady=(5, 0))
 
-        ttk.Separator(f).pack(fill="x", pady=10)
-
+        # 自动触发卡片
         auto_lf = ttk.LabelFrame(f, text=" 自动触发检测 (需Mark点) ")
         auto_lf.pack(fill="x", pady=5)
-
-        auto_row = ttk.Frame(auto_lf)
-        auto_row.pack(fill="x", padx=5, pady=5)
+        ac = tk.Frame(auto_lf, bg=THEME["bg_card"])
+        ac.pack(fill="x", padx=6, pady=6)
 
         self.var_auto_trigger = tk.BooleanVar(value=False)
-        self.chk_auto = ttk.Checkbutton(auto_row, text="勾选开启自动检测", variable=self.var_auto_trigger, command=self.on_auto_switch)
-        self.chk_auto.pack(side="left")
+        self.chk_auto = ttk.Checkbutton(ac, text="勾选开启自动检测", variable=self.var_auto_trigger, command=self.on_auto_switch)
+        self.chk_auto.pack(anchor="w", pady=(0, 4))
 
         self.var_delay = tk.DoubleVar(value=0.5)
-        tk.Scale(auto_lf, from_=0, to=10, resolution=0.1, orient="h", label="匹配后延迟触发 (0-10s)", variable=self.var_delay, bg="#2E2E2E", fg="white").pack(fill="x", padx=5, pady=2)
+        make_styled_scale(ac, from_=0, to=10, resolution=0.1, label="匹配后延迟触发 (0-10s)", variable=self.var_delay).pack(fill="x", pady=2)
 
         self.var_mark_exp = tk.IntVar(value=20)
-        tk.Scale(auto_lf, from_=0, to=100, orient="h", label="Mark点搜索范围外扩 (0-100%)", variable=self.var_mark_exp, bg="#2E2E2E", fg="white").pack(fill="x", padx=5, pady=2)
+        make_styled_scale(ac, from_=0, to=100, label="Mark点搜索外扩 (0-100%)", variable=self.var_mark_exp).pack(fill="x", pady=2)
 
-        ttk.Separator(f).pack(fill="x", pady=10)
+        # 检测画框卡片
+        roi_lf = ttk.LabelFrame(f, text=" 检测区域 (ROI) ")
+        roi_lf.pack(fill="x", pady=5)
+        rc = tk.Frame(roi_lf, bg=THEME["bg_card"])
+        rc.pack(fill="x", padx=6, pady=6)
 
-        ttk.Label(f, text="检测画框:", font=("",10,"bold")).pack(anchor="w")
-        ttk.Button(f, text="📥 加载模板1检测框", command=lambda: self.load_tmpl_roi('1')).pack(fill="x", pady=2)
-        ttk.Button(f, text="📥 加载模板2检测框", command=lambda: self.load_tmpl_roi('2')).pack(fill="x", pady=2)
-        ttk.Button(f, text="🖊️ 画待测区 (用模板1检测)", command=lambda: self.set_mode('test_roi_1')).pack(fill="x", pady=2)
-        ttk.Button(f, text="🖊️ 画待测区 (用模板2检测)", command=lambda: self.set_mode('test_roi_2')).pack(fill="x", pady=2)
-        ttk.Button(f, text="🗑️ 清除当前框", command=self.clear_test_boxes).pack(fill="x", pady=5)
+        r1 = tk.Frame(rc, bg=THEME["bg_card"])
+        r1.pack(fill="x", pady=(0, 4))
+        ttk.Button(r1, text="📥 模板1框", command=lambda: self.load_tmpl_roi('1')).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(r1, text="📥 模板2框", command=lambda: self.load_tmpl_roi('2')).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        ttk.Separator(f).pack(fill="x", pady=10)
+        r2 = tk.Frame(rc, bg=THEME["bg_card"])
+        r2.pack(fill="x", pady=(0, 4))
+        ttk.Button(r2, text="🖊️ 待测区(T1)", command=lambda: self.set_mode('test_roi_1')).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        ttk.Button(r2, text="🖊️ 待测区(T2)", command=lambda: self.set_mode('test_roi_2')).pack(side="left", fill="x", expand=True, padx=(3, 0))
 
-        ttk.Button(f, text="🔍 开始手动检测", command=self.run_detection).pack(fill="x", pady=15)
+        ttk.Button(rc, text="🗑️ 清除当前检测框", style="Danger.TButton", command=self.clear_test_boxes).pack(fill="x")
+
+        ttk.Button(f, text="▶ 开始手动检测", style="Success.TButton", command=self.run_detection).pack(fill="x", pady=(10, 6))
 
     # ================= 调整模式相关 =================
     def toggle_adjust_mode(self):
@@ -294,14 +488,14 @@ class ModernUI(tk.Tk):
             self.adjust_mode = True
             self.draw_mode = None
             self.temp_rect_id = None
-            self.btn_adjust.config(bg="green", fg="white")
+            self.btn_adjust.config(text="🔧 调整模板 (已开启)", bg=THEME["success"], fg="#FFFFFF")
             self.lbl_status.config(text="调整模式已开启：拖动虚线框或Pin框进行微调。")
             logger.info("调整模式开启")
 
     def exit_adjust_mode(self):
         if self.adjust_mode:
             self.adjust_mode = False
-            self.btn_adjust.config(bg="#4A4A4A", fg="white")
+            self.btn_adjust.config(text="🔧 调整模板 (关闭)", bg=THEME["bg_btn"], fg=THEME["fg_primary"])
             self.lbl_status.config(text="调整模式已关闭。")
             self.drag_info = None
             logger.info("调整模式关闭")
@@ -325,6 +519,7 @@ class ModernUI(tk.Tk):
             self.is_live = True
             self.preview_live = True
             self.btn_cam.config(text="关闭相机/恢复实时")
+            self._update_mode_badge("● 实时预览中", "#34D399", THEME["success_bg"])
             self.update_camera()
         else:
             if not self.preview_live:
@@ -340,6 +535,7 @@ class ModernUI(tk.Tk):
                 self.is_live = False
                 if self.cap: self.cap.release()
                 self.btn_cam.config(text="打开相机")
+                self._update_mode_badge("● 相机未连接", THEME["fg_secondary"], "#262C38")
                 self.lbl_status.config(text="相机已关闭")
 
     def update_camera(self):
@@ -367,7 +563,7 @@ class ModernUI(tk.Tk):
                             if self.auto_trigger_on:
                                 self.trigger_cooldown = False
 
-                elif self.auto_trigger_on and self.engine.marks and not getattr(self, 'showing_result', False) and not getattr(self, 'wait_remove', False):
+                elif not self.is_locked and self.auto_trigger_on and self.engine.marks and not getattr(self, 'showing_result', False) and not getattr(self, 'wait_remove', False):
                     now = time.time()
                     if now - self.last_check_time >= 1.0:
                         self.last_check_time = now
@@ -387,7 +583,7 @@ class ModernUI(tk.Tk):
         self.after(30, self.update_camera)
 
     def do_auto_trigger(self):
-        if not self.auto_trigger_on:
+        if self.is_locked or not self.auto_trigger_on:
             self.trigger_waiting = False
             return
 
@@ -400,6 +596,8 @@ class ModernUI(tk.Tk):
         self.trigger_cooldown = True
 
     def capture_image(self, event=None, skip_detect=False):
+        if self.is_locked:
+            return
         if self.latest_frame is None:
             messagebox.showwarning("提示", "当前没有图像，请先加载图片或打开相机")
             return
@@ -465,9 +663,9 @@ class ModernUI(tk.Tk):
                 save_path = p.get("save_path", "")
                 self.var_save_path.set(save_path)
                 if save_path:
-                    self.lbl_save_path.config(foreground="#AAA", text=save_path)
+                    self.lbl_save_path.config(fg=THEME["fg_secondary"], text=save_path)
                 else:
-                    self.lbl_save_path.config(foreground="red", text="【未设置保存路径】")
+                    self.lbl_save_path.config(fg="#F87171", text="【未设置保存路径】")
 
                 self.test_rois = prog_data.get("test_rois", [])
 
@@ -497,38 +695,135 @@ class ModernUI(tk.Tk):
         path = filedialog.askdirectory(title="选择检测图片保存根路径")
         if path:
             self.var_save_path.set(path)
-            self.lbl_save_path.config(foreground="#AAA", text=path)
+            self.lbl_save_path.config(fg=THEME["fg_secondary"], text=path)
             logger.info(f"图片自动保存根路径已设置为: {path}")
+
+    # ================= 界面锁定与管理员解锁 =================
+    def lock_interface(self, lock_info, persist=True):
+        """锁定整个主界面，直至管理员输入正确密码解锁"""
+        if self.is_locked and self.lock_overlay and self.lock_overlay.winfo_exists():
+            self.lock_overlay.lift()
+            return
+
+        sn = (lock_info.get("sn") or "").strip()
+        ng_count = int(lock_info.get("ng_count", self.MAX_NG_LOCK_COUNT))
+        task = lock_info.get("task", "")
+        emp = lock_info.get("emp", "")
+        reason = lock_info.get("reason") or f"同一 SN 连续测试 NG 达到 {ng_count} 次"
+        lock_time = lock_info.get("time") or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        self.is_locked = True
+        self.current_sn = ""
+        self.sn_dialog.close()
+
+        # 锁定期间暂停自动触发检测
+        if self.auto_trigger_on:
+            self.auto_trigger_on = False
+            self.var_auto_trigger.set(False)
+        self.trigger_waiting = False
+
+        if persist:
+            lock_info = self.ng_board.records.set_locked(
+                sn=sn,
+                ng_count=ng_count,
+                reason=reason,
+                task=task,
+                emp=emp,
+                lock_time=lock_time,
+            )
+        else:
+            lock_info = {
+                "locked": True,
+                "sn": sn,
+                "ng_count": ng_count,
+                "reason": reason,
+                "task": task,
+                "emp": emp,
+                "time": lock_time,
+            }
+
+        self.lbl_status.config(
+            text=f"【界面已锁定】SN [{sn}] 连续 {ng_count} 次检测 NG，请输入管理员密码解锁！"
+        )
+        self._update_mode_badge("🔒 界面已锁定", "#FCA5A5", THEME["danger_bg"])
+        logger.warning(f"界面已锁定: SN={sn} | 连续NG次数={ng_count}")
+
+        self.lock_overlay = ScreenLockOverlay(
+            self,
+            lock_info=lock_info,
+            verify_cb=self._verify_unlock_password,
+            on_unlocked_cb=self._on_interface_unlocked,
+        )
+
+    def _verify_unlock_password(self, password):
+        ok = self.config_manager.verify_password(password)
+        if not ok:
+            logger.warning("界面解锁失败：管理员密码验证未通过")
+        return ok
+
+    def _on_interface_unlocked(self):
+        unlocked_sn = self.ng_board.records.clear_lock(reset_sn_count=True)
+        if unlocked_sn:
+            self.ng_board.refresh_item(unlocked_sn)
+        self.is_locked = False
+        self.lock_overlay = None
+        self.lbl_status.config(text="管理员已解锁界面，请确认产品状态后继续操作。")
+        if self.is_live:
+            self._update_mode_badge("● 实时预览中", "#34D399", THEME["success_bg"])
+        else:
+            self._update_mode_badge("● 相机未连接", THEME["fg_secondary"], "#262C38")
+        logger.info(f"管理员验证通过，界面已解锁: SN={unlocked_sn}")
 
     # ================= 扫码触发 =================
     def open_sn_dialog(self):
+        if self.is_locked:
+            return
         if not self.test_rois:
             messagebox.showwarning("警告", "请先绘制或加载待测区，再开启扫码检测！")
             return
         self.sn_dialog.show()
 
     def on_sn_entered(self, sn):
+        if self.is_locked:
+            return
         self.current_sn = sn
         self.after(100, self.trigger_sn_detection)
 
     def trigger_sn_detection(self):
+        if self.is_locked:
+            self.current_sn = ""
+            return
         self.capture_image(skip_detect=True)
         if self.cv_img is None:
             messagebox.showerror("错误", "未能获取图像，请检查相机状态")
             self.current_sn = ""
             return
 
+        self._last_sn_ng_count = 0
         is_ok = self.run_detection()
+
+        if self.is_locked:
+            self.current_sn = ""
+            return
 
         if is_ok:
             self.lbl_status.config(text=f"[{self.current_sn}] 检测OK。定格展示中，3秒后恢复。")
             self.current_sn = ""
             self.after(500, self.open_sn_dialog)
         else:
-            self.lbl_status.config(text=f"[{self.current_sn}] 检测NG！需要人工确认！")
-            messagebox.showwarning("检测 NG", f"SN: {self.current_sn}\n\n该产品检测出不良 (NG) 或出现错误，请手动确认！")
+            ng_cnt = self._last_sn_ng_count
+            self.lbl_status.config(
+                text=f"[{self.current_sn}] 检测NG（第 {ng_cnt}/{self.MAX_NG_LOCK_COUNT} 次）！需要人工确认！"
+            )
+            messagebox.showwarning(
+                "检测 NG",
+                f"SN: {self.current_sn}\n\n"
+                f"该产品检测出不良 (NG) 或出现错误（当前连续 NG：{ng_cnt}/{self.MAX_NG_LOCK_COUNT} 次，"
+                f"满 {self.MAX_NG_LOCK_COUNT} 次将锁定界面），请手动确认！"
+            )
             self.current_sn = ""
-            self.after(500, self.open_sn_dialog)
+            if not self.is_locked:
+                self.after(500, self.open_sn_dialog)
 
     def update_task_stats(self, is_ok):
         current_task = self.var_task_order.get().strip()
@@ -553,9 +848,17 @@ class ModernUI(tk.Tk):
         stats_text = f"任务: {self.stats_task_order} | OK: {self.stats_ok_count} | NG: {self.stats_ng_count} | 总计: {self.stats_total_count}"
 
         self.lbl_stats.config(text=stats_text)
+        if hasattr(self, "lbl_pill_ok"):
+            self.lbl_pill_ok.config(text=f"OK {self.stats_ok_count}")
+            self.lbl_pill_ng.config(text=f"NG {self.stats_ng_count}")
+            self.lbl_pill_total.config(text=f"总计 {self.stats_total_count}")
         logger.info(f"【测试统计】{stats_text}{emp_info}")
 
     def on_auto_switch(self):
+        if self.is_locked:
+            self.var_auto_trigger.set(False)
+            self.auto_trigger_on = False
+            return
         state = self.var_auto_trigger.get()
         if state and not self.engine.marks:
             messagebox.showwarning("警告", "当前模板未包含Mark点！请先在模板制作页面绘制并保存包含Mark点的模板。")
@@ -698,28 +1001,30 @@ class ModernUI(tk.Tk):
 
     # ================= 检测主流程 =================
     def run_detection(self):
+        if self.is_locked:
+            return False
         task = self.var_task_order.get().strip()
         emp = self.var_emp_id.get().strip()
         path = self.var_save_path.get().strip()
 
         valid = True
         if not task:
-            self.entry_task.config(bg="#FFCCCC")
+            self.entry_task.config(bg="#4C1D24")
             valid = False
         else:
-            self.entry_task.config(bg="white")
+            self.entry_task.config(bg=THEME["bg_input"])
 
         if not emp:
-            self.entry_emp.config(bg="#FFCCCC")
+            self.entry_emp.config(bg="#4C1D24")
             valid = False
         else:
-            self.entry_emp.config(bg="white")
+            self.entry_emp.config(bg=THEME["bg_input"])
 
         if not path:
-            self.lbl_save_path.config(foreground="red", text="【未设置保存路径 - 点击上方按钮设置】")
+            self.lbl_save_path.config(fg="#F87171", text="【未设置保存路径 - 点击上方按钮设置】")
             valid = False
         else:
-            self.lbl_save_path.config(foreground="#AAA", text=path)
+            self.lbl_save_path.config(fg=THEME["fg_secondary"], text=path)
 
         if not valid:
             if not getattr(self, '_alerted_missing_fields', False):
@@ -778,14 +1083,25 @@ class ModernUI(tk.Tk):
             )
             self.update_task_stats(is_all_ok)
 
-            # ===== 更新 NG 看板（携带任务令/员工号并加密持久化） =====
+            # ===== 更新 NG 看板（携带任务令/员工号并加密持久化）及连续NG锁定检查 =====
             sn = (getattr(self, 'current_sn', '') or '').strip()
             if sn:
                 if is_all_ok:
                     self.ng_board.mark_ok(sn)
+                    self._last_sn_ng_count = 0
                 else:
-                    self.ng_board.mark_ng(sn, reason="检测NG", task=task, emp=emp)
-            # =========================================================
+                    ng_count = self.ng_board.mark_ng(sn, reason="检测NG", task=task, emp=emp)
+                    self._last_sn_ng_count = ng_count
+                    if ng_count >= self.MAX_NG_LOCK_COUNT:
+                        self.lock_interface({
+                            "sn": sn,
+                            "ng_count": ng_count,
+                            "reason": f"同一 SN 连续测试 NG 达到 {ng_count} 次",
+                            "task": task,
+                            "emp": emp,
+                            "time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        }, persist=True)
+            # =======================================================================
 
             self.wait_remove = True
             self.last_move_check_time = time.time()
@@ -1003,6 +1319,8 @@ class ModernUI(tk.Tk):
         self.canvas.create_text(cx, cy, text=txt, fill=c, anchor="sw", font=("Arial", 10, "bold"), tags="overlay")
 
     def on_closing(self):
+        if self.is_locked:
+            logger.warning("界面处于锁定状态，程序退出（下次启动将保持锁定）")
         logger.info("程序准备退出")
         if hasattr(self, 'cap') and self.cap: self.cap.release()
         self.destroy()

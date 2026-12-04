@@ -1,6 +1,7 @@
 # config_manager.py
 import json
 import os
+import hmac
 import hashlib
 import secrets
 import logging
@@ -53,7 +54,7 @@ class ConfigManager:
         data = self._make_default_config()
         self.data = data
         self._save()
-        logger.info(f"创建默认配置文件，默认管理员密码: {self.DEFAULT_PASSWORD}")
+        logger.info("已创建默认配置文件（使用初始管理员密码，请及时修改）")
         return data
 
     # ---------- 对外接口 ----------
@@ -62,7 +63,7 @@ class ConfigManager:
             return False
         try:
             h = self._hash_password(password, self.data["salt"])
-            return h == self.data["password_hash"]
+            return hmac.compare_digest(h, self.data["password_hash"])
         except Exception as e:
             logger.error(f"密码验证异常: {e}")
             return False

@@ -5,17 +5,18 @@ from datetime import datetime
 import logging
 
 from ng_records import NGRecordManager
+from ui_components import THEME
 
 logger = logging.getLogger("NGBoard")
 
 
 class PasswordDialog(tk.Toplevel):
-    """与主 UI 深色主题一致的密码输入对话框"""
+    """与主 UI 深色工业主题一致的密码输入对话框"""
 
     def __init__(self, parent, title="管理员验证", prompt="请输入管理员密码:"):
         super().__init__(parent)
         self.title(title)
-        self.configure(bg="#2E2E2E")
+        self.configure(bg=THEME["bg_card"])
         self.resizable(False, False)
         self.result = None
         self.attributes("-topmost", True)
@@ -25,23 +26,35 @@ class PasswordDialog(tk.Toplevel):
         try:
             px, py = parent.winfo_rootx(), parent.winfo_rooty()
             pw, ph = parent.winfo_width(), parent.winfo_height()
-            w, h = 340, 160
+            w, h = 380, 175
             x = px + max(0, (pw - w) // 2)
             y = py + max(0, (ph - h) // 2)
             self.geometry(f"{w}x{h}+{x}+{y}")
         except Exception:
-            self.geometry("340x160")
+            self.geometry("380x175")
 
-        ttk.Label(self, text=prompt, background="#2E2E2E", foreground="white",
-                  font=("Segoe UI", 10)).pack(pady=(20, 8), padx=20, anchor="w")
+        # 顶部蓝色装饰条
+        tk.Frame(self, bg=THEME["primary"], height=4).pack(fill="x")
 
-        self.entry = ttk.Entry(self, show="*", font=("Segoe UI", 12))
-        self.entry.pack(fill="x", padx=20, pady=(0, 12))
+        body = tk.Frame(self, bg=THEME["bg_card"], padx=22, pady=16)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(
+            body,
+            text=prompt,
+            bg=THEME["bg_card"],
+            fg=THEME["fg_primary"],
+            font=(THEME["font_family"], 10),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        self.entry = ttk.Entry(body, show="*", font=(THEME["font_mono"], 12))
+        self.entry.pack(fill="x", ipady=3, pady=(0, 16))
         self.entry.focus_set()
 
-        btn_f = ttk.Frame(self)
-        btn_f.pack(fill="x", padx=20, pady=(0, 15))
-        ttk.Button(btn_f, text="确定", command=self._on_ok).pack(side="right", padx=(6, 0))
+        btn_f = tk.Frame(body, bg=THEME["bg_card"])
+        btn_f.pack(fill="x")
+        ttk.Button(btn_f, text="确定", style="Primary.TButton", command=self._on_ok).pack(side="right", padx=(8, 0))
         ttk.Button(btn_f, text="取消", command=self._on_cancel).pack(side="right")
 
         self.entry.bind("<Return>", lambda e: self._on_ok())
@@ -66,17 +79,22 @@ class PasswordDialog(tk.Toplevel):
 
 
 class NGBoard(tk.Frame):
-    """NG看板：显示 NG 产品 SN，支持管理员密码移除 / 复测通过自动移除
+    """NG看板：显示 NG 产品 SN 及 NG 次数，支持管理员密码移除 / 复测通过自动移除
 
     数据由 NGRecordManager 加密持久化，UI 仅作为视图。
     """
 
     def __init__(self, parent, config_manager, record_manager=None):
-        super().__init__(parent, bg="#3A3A3A", bd=1, relief="solid",
-                         highlightthickness=1, highlightbackground="#5A5A5A")
+        super().__init__(
+            parent,
+            bg=THEME["bg_card"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=THEME["border_light"],
+        )
         self.config = config_manager
         self.records = record_manager or NGRecordManager()
-        self.ui_items = {}      # sn -> Frame（UI 缓存）
+        self.ui_items = {}      # sn -> dict(frame, lbl_sn, lbl_cnt, lbl_time)
         self.admin_mode = False
         self.is_collapsed = False
 
@@ -86,57 +104,94 @@ class NGBoard(tk.Frame):
 
     # ---------- UI ----------
     def _init_ui(self):
-        header = tk.Frame(self, bg="#B71C1C")
+        ff = THEME["font_family"]
+        header = tk.Frame(self, bg=THEME["danger_dark"], padx=4, pady=3)
         header.pack(fill="x")
 
-        self.lbl_title = tk.Label(header, text="⚠ NG看板 (0)",
-                                  bg="#B71C1C", fg="white",
-                                  font=("Segoe UI", 10, "bold"))
-        self.lbl_title.pack(side="left", padx=8, pady=4)
+        self.lbl_title = tk.Label(
+            header,
+            text="⚠ NG看板 (0)",
+            bg=THEME["danger_dark"],
+            fg="#FFFFFF",
+            font=(ff, 9, "bold"),
+        )
+        self.lbl_title.pack(side="left", padx=6, pady=3)
 
-        self.btn_collapse = tk.Button(header, text="▼", command=self.toggle_collapse,
-                                      bg="#8B0000", fg="white", relief="flat",
-                                      font=("Segoe UI", 9, "bold"), width=2, bd=0,
-                                      activebackground="#6B0000", activeforeground="white")
-        self.btn_collapse.pack(side="right", padx=(0, 4), pady=2)
+        self.btn_collapse = tk.Button(
+            header,
+            text="▼",
+            command=self.toggle_collapse,
+            bg="#7F1D1D",
+            fg="#FFFFFF",
+            relief="flat",
+            font=(ff, 8, "bold"),
+            width=3,
+            bd=0,
+            cursor="hand2",
+            activebackground="#631717",
+            activeforeground="#FFFFFF",
+        )
+        self.btn_collapse.pack(side="right", padx=(2, 2), pady=2)
 
-        self.btn_admin = tk.Button(header, text="🔒", command=self.toggle_admin,
-                                   bg="#8B0000", fg="white", relief="flat",
-                                   font=("Segoe UI", 10), width=3, bd=0,
-                                   activebackground="#6B0000", activeforeground="white")
-        self.btn_admin.pack(side="right", padx=(0, 4), pady=2)
+        self.btn_admin = tk.Button(
+            header,
+            text="🔒",
+            command=self.toggle_admin,
+            bg="#7F1D1D",
+            fg="#FFFFFF",
+            relief="flat",
+            font=(ff, 9),
+            width=3,
+            bd=0,
+            cursor="hand2",
+            activebackground="#631717",
+            activeforeground="#FFFFFF",
+        )
+        self.btn_admin.pack(side="right", padx=(0, 2), pady=2)
         self.btn_admin.bind("<Button-3>", self._on_admin_right_click)
 
-        self.body = tk.Frame(self, bg="#3A3A3A")
+        self.body = tk.Frame(self, bg=THEME["bg_sidebar"])
         self.body.pack(fill="both", expand=True)
 
-        self.canvas = tk.Canvas(self.body, bg="#3A3A3A", highlightthickness=0,
-                                height=180, width=300)
-        self.scrollbar = ttk.Scrollbar(self.body, orient="vertical",
-                                       command=self.canvas.yview)
+        self.canvas = tk.Canvas(
+            self.body,
+            bg=THEME["bg_sidebar"],
+            highlightthickness=0,
+            height=185,
+            width=330,
+        )
+        self.scrollbar = ttk.Scrollbar(self.body, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
 
-        self.inner = tk.Frame(self.canvas, bg="#3A3A3A")
+        self.inner = tk.Frame(self.canvas, bg=THEME["bg_sidebar"])
         self.inner_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
 
-        self.inner.bind("<Configure>",
-                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>",
-                         lambda e: self.canvas.itemconfig(self.inner_id, width=e.width))
+        self.inner.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfig(self.inner_id, width=e.width),
+        )
 
-        self.lbl_empty = tk.Label(self.inner, text="暂无 NG 记录 ✓",
-                                  bg="#3A3A3A", fg="#888",
-                                  font=("Segoe UI", 9, "italic"))
-        self.lbl_empty.pack(pady=20)
+        self.lbl_empty = tk.Label(
+            self.inner,
+            text="暂无 NG 记录 ✓",
+            bg=THEME["bg_sidebar"],
+            fg=THEME["fg_muted"],
+            font=(ff, 9),
+        )
+        self.lbl_empty.pack(pady=24)
 
         self._update_title()
 
     def _handle_load_error(self):
         """若持久化记录加载失败，界面提示"""
         if self.records.load_error:
-            self.lbl_title.config(text="⚠ NG看板 (数据异常)", bg="#E65100")
+            self.lbl_title.config(text="⚠ NG看板 (数据异常)", bg="#B45309")
             logger.error(f"NG看板检测到数据异常: {self.records.load_error}")
 
     def _restore_from_records(self):
@@ -145,91 +200,181 @@ class NGBoard(tk.Frame):
             self._add_ui_item(rec['sn'], rec.get('time', ''), rec)
 
     # ---------- 业务逻辑 ----------
+    @staticmethod
+    def _format_count_badge(ng_count, total_count):
+        if ng_count <= 0 and total_count > 0:
+            return f"累计{total_count}", "#475569"
+        if ng_count >= 3:
+            return f"×{ng_count}", "#DC2626"
+        if ng_count == 2:
+            return f"×{ng_count}", "#D97706"
+        return f"×{ng_count}", "#64748B"
+
     def _add_ui_item(self, sn, time_str, record=None):
         if sn in self.ui_items:
+            self._update_ui_item(sn, record)
             return
         if not time_str:
             time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        # 缩短显示时间（完整时间在右键详情里）
         short_time = time_str[5:16] if len(time_str) >= 16 else time_str
+        rec_data = record or {}
+        ng_count = int(rec_data.get('ng_count', 1))
+        total_count = int(rec_data.get('total_ng_count', ng_count))
+        badge_txt, badge_bg = self._format_count_badge(ng_count, total_count)
 
-        item = tk.Frame(self.inner, bg="#4A2A2A")
-        item.pack(fill="x", pady=1, padx=2)
+        row_bg = "#2A1F24"
+        item = tk.Frame(
+            self.inner,
+            bg=row_bg,
+            highlightthickness=1,
+            highlightbackground="#452930",
+        )
+        item.pack(fill="x", pady=2, padx=4)
 
-        lbl = tk.Label(item, text=sn, bg="#4A2A2A", fg="#FFB0B0",
-                       font=("Consolas", 9, "bold"), anchor="w")
-        lbl.pack(side="left", fill="x", expand=True, padx=4, pady=2)
+        lbl = tk.Label(
+            item,
+            text=sn,
+            bg=row_bg,
+            fg="#FECACA",
+            font=(THEME["font_mono"], 9, "bold"),
+            anchor="w",
+        )
+        lbl.pack(side="left", fill="x", expand=True, padx=6, pady=4)
 
-        lbl_time = tk.Label(item, text=short_time, bg="#4A2A2A", fg="#AAA",
-                            font=("Consolas", 8), width=13)
+        lbl_cnt = tk.Label(
+            item,
+            text=badge_txt,
+            bg=badge_bg,
+            fg="#FFFFFF",
+            font=(THEME["font_mono"], 8, "bold"),
+            padx=5,
+            pady=1,
+        )
+        lbl_cnt.pack(side="left", padx=3, pady=3)
+
+        lbl_time = tk.Label(
+            item,
+            text=short_time,
+            bg=row_bg,
+            fg=THEME["fg_secondary"],
+            font=(THEME["font_mono"], 8),
+            width=12,
+        )
         lbl_time.pack(side="left", padx=2)
 
-        btn_rm = tk.Button(item, text="✕", command=lambda s=sn: self.remove_item(s),
-                           bg="#6B0000", fg="white", relief="flat",
-                           font=("Segoe UI", 8, "bold"), width=2, bd=0,
-                           activebackground="#8B0000", activeforeground="white")
-        btn_rm.pack(side="right", padx=2, pady=1)
+        btn_rm = tk.Button(
+            item,
+            text="✕",
+            command=lambda s=sn: self.remove_item(s),
+            bg="#5B1F26",
+            fg="#FCA5A5",
+            relief="flat",
+            font=(THEME["font_family"], 8, "bold"),
+            width=2,
+            bd=0,
+            cursor="hand2",
+            activebackground=THEME["danger"],
+            activeforeground="#FFFFFF",
+        )
+        btn_rm.pack(side="right", padx=4, pady=3)
 
         # 右键查看详情
         def show_detail(e, s=sn):
             rec = self.records.find(s) or record or {'sn': s}
             msg = "\n".join([
                 f"SN: {rec.get('sn', s)}",
-                f"时间: {rec.get('time', '未知')}",
+                f"当前连续NG: {rec.get('ng_count', 1)} 次",
+                f"累计NG次数: {rec.get('total_ng_count', rec.get('ng_count', 1))} 次",
+                f"最近时间: {rec.get('time', '未知')}",
                 f"任务令: {rec.get('task', '') or '未记录'}",
                 f"员工号: {rec.get('emp', '') or '未记录'}",
                 f"原因: {rec.get('reason', '') or '未记录'}",
             ])
-            menu = tk.Menu(self, tearoff=0, bg="#2E2E2E", fg="white",
-                           activebackground="#4A4A4A", activeforeground="white")
-            menu.add_command(label=msg.split("\n")[0], state="disabled")
-            for line in msg.split("\n")[1:]:
+            menu = tk.Menu(
+                self,
+                tearoff=0,
+                bg=THEME["bg_card"],
+                fg=THEME["fg_primary"],
+                activebackground=THEME["bg_btn_hover"],
+                activeforeground="#FFFFFF",
+            )
+            for line in msg.split("\n"):
                 menu.add_command(label=line, state="disabled")
             try:
                 menu.tk_popup(e.x_root, e.y_root)
             finally:
                 menu.grab_release()
 
-        for w in (item, lbl, lbl_time):
+        for w in (item, lbl, lbl_cnt, lbl_time):
             w.bind("<Button-3>", show_detail)
 
-        self.ui_items[sn] = item
+        self.ui_items[sn] = {
+            'frame': item,
+            'lbl_sn': lbl,
+            'lbl_cnt': lbl_cnt,
+            'lbl_time': lbl_time,
+        }
         self._update_title()
 
+    def _update_ui_item(self, sn, record=None):
+        entry = self.ui_items.get(sn)
+        if not entry:
+            return
+        rec = record or self.records.find(sn) or {}
+        time_str = rec.get('time', '')
+        short_time = time_str[5:16] if len(time_str) >= 16 else time_str
+        ng_count = int(rec.get('ng_count', 1))
+        total_count = int(rec.get('total_ng_count', ng_count))
+        badge_txt, badge_bg = self._format_count_badge(ng_count, total_count)
+        entry['lbl_cnt'].config(text=badge_txt, bg=badge_bg)
+        if short_time:
+            entry['lbl_time'].config(text=short_time)
+
+    def refresh_item(self, sn):
+        """刷新指定 SN 在看板中的显示"""
+        sn = (sn or "").strip()
+        if sn and sn in self.ui_items:
+            self._update_ui_item(sn)
+
     def _remove_ui_item(self, sn):
-        fr = self.ui_items.pop(sn, None)
-        if fr:
+        entry = self.ui_items.pop(sn, None)
+        if entry:
             try:
-                fr.destroy()
+                entry['frame'].destroy()
             except Exception:
                 pass
         self._update_title()
 
     def _update_title(self):
         count = len(self.ui_items)
-        admin_tag = " [管理员]" if self.admin_mode else ""
-        self.lbl_title.config(text=f"⚠ NG看板 ({count}){admin_tag}",
-                              bg="#B71C1C" if not self.records.load_error else "#E65100")
+        admin_tag = " · 管理员" if self.admin_mode else ""
+        self.lbl_title.config(
+            text=f"⚠ NG看板 ({count}){admin_tag}",
+            bg=THEME["danger_dark"] if not self.records.load_error else "#B45309",
+        )
 
         if count == 0:
             if not self.lbl_empty.winfo_ismapped():
-                self.lbl_empty.pack(pady=20)
+                self.lbl_empty.pack(pady=24)
         else:
             if self.lbl_empty.winfo_ismapped():
                 self.lbl_empty.pack_forget()
 
     # ---------- 对外接口 ----------
     def mark_ng(self, sn, reason="", task="", emp=""):
-        """标记某 SN 为 NG（加入看板 + 持久化）"""
+        """标记某 SN 为 NG（新增或累加次数 + 持久化），返回该 SN 当前连续 NG 次数"""
         sn = (sn or "").strip()
-        if not sn or self.records.contains(sn):
-            return False
-        if not self.records.add(sn, reason=reason, task=task, emp=emp):
-            return False
+        if not sn:
+            return 0
+        is_new, ng_count = self.records.record_ng(sn, reason=reason, task=task, emp=emp)
         rec = self.records.find(sn) or {}
-        self._add_ui_item(sn, rec.get('time', ''), rec)
-        logger.info(f"NG看板 新增: SN={sn}")
-        return True
+        if is_new or sn not in self.ui_items:
+            self._add_ui_item(sn, rec.get('time', ''), rec)
+            logger.info(f"NG看板 新增: SN={sn} (第 {ng_count} 次NG)")
+        else:
+            self._update_ui_item(sn, rec)
+            logger.info(f"NG看板 更新: SN={sn} (第 {ng_count} 次NG)")
+        return ng_count
 
     def mark_ok(self, sn):
         """某 SN 复测通过，自动从看板移除"""
@@ -251,6 +396,7 @@ class NGBoard(tk.Frame):
             if not pwd:
                 return False
             if not self.config.verify_password(pwd):
+                logger.warning(f"移除 NG 记录验证失败: SN={sn}")
                 messagebox.showerror("错误", "密码错误，无法移除！")
                 return False
 
@@ -263,7 +409,7 @@ class NGBoard(tk.Frame):
     def toggle_admin(self):
         if self.admin_mode:
             self.admin_mode = False
-            self.btn_admin.config(text="🔒", bg="#8B0000")
+            self.btn_admin.config(text="🔒", bg="#7F1D1D")
             self._update_title()
             logger.info("管理员模式 已退出")
             return
@@ -273,16 +419,22 @@ class NGBoard(tk.Frame):
             return
         if self.config.verify_password(pwd):
             self.admin_mode = True
-            self.btn_admin.config(text="🔓", bg="#2E7D32")
+            self.btn_admin.config(text="🔓", bg=THEME["success_hover"])
             self._update_title()
             logger.info("管理员模式 登录成功")
         else:
+            logger.warning("管理员模式 登录验证失败")
             messagebox.showerror("错误", "密码错误！")
 
     def _on_admin_right_click(self, event):
-        menu = tk.Menu(self, tearoff=0,
-                       bg="#2E2E2E", fg="white",
-                       activebackground="#4A4A4A", activeforeground="white")
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=THEME["bg_card"],
+            fg=THEME["fg_primary"],
+            activebackground=THEME["primary"],
+            activeforeground="#FFFFFF",
+        )
         if self.admin_mode:
             menu.add_command(label="退出管理员登录", command=self.toggle_admin)
         else:
@@ -313,6 +465,7 @@ class NGBoard(tk.Frame):
         old_pwd = PasswordDialog.ask(parent, prompt="请输入当前管理员密码:")
         if not old_pwd or not self.config.verify_password(old_pwd):
             if old_pwd:
+                logger.warning("修改管理员密码验证失败：当前密码不正确")
                 messagebox.showerror("错误", "当前密码错误！")
             return
 
