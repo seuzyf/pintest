@@ -1,6 +1,7 @@
 # config_manager.py
 import json
 import os
+import sys
 import hmac
 import hashlib
 import secrets
@@ -9,12 +10,20 @@ import logging
 logger = logging.getLogger("ConfigManager")
 
 
+def _get_app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 class ConfigManager:
     """本地配置管理：加密存储管理员密码等敏感信息"""
 
     DEFAULT_PASSWORD = "321321"
 
-    def __init__(self, config_path="app_config.json"):
+    def __init__(self, config_path=None):
+        if config_path is None:
+            config_path = os.path.join(_get_app_dir(), "app_config.json")
         self.config_path = config_path
         self.data = self._load_or_create()
 
@@ -33,8 +42,12 @@ class ConfigManager:
 
     def _save(self):
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
+            tmp_path = self.config_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.config_path)
             logger.info(f"配置文件已保存: {self.config_path}")
         except Exception as e:
             logger.error(f"保存配置文件失败: {e}")

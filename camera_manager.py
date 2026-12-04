@@ -170,10 +170,11 @@ class OptCamera:
             
         except Exception as e:
             logger.error(f"OPT相机取图异常: {e}")
-            try:
-                self.m_cam.SciCam_FreePayload(ppayload)
-            except:
-                pass
+            if ppayload.value:
+                try:
+                    self.m_cam.SciCam_FreePayload(ppayload)
+                except Exception:
+                    pass
             return False, None
 
     def release(self):
