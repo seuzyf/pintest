@@ -70,6 +70,8 @@ class ModernUI(tk.Tk):
 
         self.tmpl_boxes = {'frame_1': [], 'pin_1': [], 'frame_2': [], 'pin_2': []}
         self.mark_boxes = []
+        self.template_img = None          # 模板标准图（绘制/重建Mark时的取图来源）
+        self._detect_abort_reason = None  # 本次检测中止原因（区别于NG）
 
         self.test_img_list = []
         self.curr_idx = -1
@@ -455,7 +457,7 @@ class ModernUI(tk.Tk):
         make_styled_scale(ac, from_=0, to=10, resolution=0.1, label="匹配后延迟触发 (0-10s)", variable=self.var_delay).pack(fill="x", pady=2)
 
         self.var_mark_exp = tk.IntVar(value=20)
-        make_styled_scale(ac, from_=0, to=100, label="Mark点搜索外扩 (0-100%)", variable=self.var_mark_exp).pack(fill="x", pady=2)
+        make_styled_scale(ac, from_=0, to=100, label="Mark点搜索外扩 (0-100%, 失败自动全图搜索)", variable=self.var_mark_exp).pack(fill="x", pady=2)
 
         # 检测画框卡片
         roi_lf = ttk.LabelFrame(f, text=" 检测区域 (ROI) ")
@@ -593,7 +595,8 @@ class ModernUI(tk.Tk):
             self.run_detection()
 
         self.trigger_waiting = False
-        self.trigger_cooldown = True
+        # 检测中止（如Mark匹配失败）时不进入冷却，允许下一周期重试；正常OK/NG则冷却
+        self.trigger_cooldown = not bool(getattr(self, '_detect_abort_reason', None))
 
     def capture_image(self, event=None, skip_detect=False):
         if self.is_locked:
@@ -619,6 +622,8 @@ class ModernUI(tk.Tk):
         f = filedialog.asksaveasfilename(defaultextension=".json", title="保存程序", filetypes=[("JSON Files", "*.json")])
         if not f: return
         try:
+            if self.mark_boxes and self.template_img is not None:
+                self.engine.set_marks(self.template_img, self.mark_boxes)  # 确保程序文件包含最新Mark
             prog_data = {
                 "templates": self.engine.templates,
                 "test_rois": self.test_rois,
@@ -681,6 +686,7 @@ class ModernUI(tk.Tk):
                         })
 
                 self.mark_boxes = [m['box'] for m in self.engine.marks]
+                self.template_img = None  # 旧标准图作废：重新加载标准图后再从mark_boxes同步Mark
                 self.redraw_overlays()
                 messagebox.showinfo("成功", "程序加载成功，请直接输入任务令与工号进行检测！")
                 self.lbl_status.config(text="程序全部参数与模板已复原")
@@ -806,6 +812,14 @@ class ModernUI(tk.Tk):
             self.current_sn = ""
             return
 
+        abort_reason = getattr(self, '_detect_abort_reason', None)
+        if not is_ok and abort_reason:
+            self.lbl_status.config(text=f"[{self.current_sn}] 检测中止：{abort_reason}")
+            messagebox.showwarning("检测中止", f"SN: {self.current_sn}\n\n{abort_reason}\n\n（本次不计入NG次数）")
+            self.current_sn = ""
+            self.after(500, self.open_sn_dialog)
+            return
+
         if is_ok:
             self.lbl_status.config(text=f"[{self.current_sn}] 检测OK。定格展示中，3秒后恢复。")
             self.current_sn = ""
@@ -883,9 +897,17 @@ class ModernUI(tk.Tk):
         self.draw_mode = mode
         self.lbl_status.config(text=f"当前绘制: {mode}")
 
+    def _sync_marks_from_ui(self):
+        """Mark框变化后，用模板标准图立即重建引擎内Mark（保证检测与保存程序时Mark已生效）"""
+        src = self.template_img if self.template_img is not None else self.cv_img
+        if src is None:
+            return
+        self.engine.set_marks(src, self.mark_boxes)
+
     def delete_last_mark(self):
         if self.mark_boxes:
             self.mark_boxes.pop()
+            self._sync_marks_from_ui()
             self.redraw_overlays()
 
     def upd_view(self, v=None):
@@ -903,6 +925,7 @@ class ModernUI(tk.Tk):
             logger.info(f"加载标准图: {p}")
             self.cv_img = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
             self.latest_frame = self.cv_img.copy()
+            self.template_img = self.cv_img.copy()
             self.canvas.load_image(self.cv_img)
             self.clear_tmpl_boxes()
 
@@ -915,6 +938,7 @@ class ModernUI(tk.Tk):
 
     def analyze_template(self):
         if self.cv_img is None: return
+        self.template_img = self.cv_img.copy()
         self.var_preview_mode.set(False); self.upd_view()
         params = {
             "thresh_min": self.s_min.get(),
@@ -924,6 +948,7 @@ class ModernUI(tk.Tk):
         }
         try:
             msg = self.engine.process_all_templates(self.cv_img, self.tmpl_boxes, params)
+            self.engine.set_marks(self.template_img, self.mark_boxes)
             if self.adjust_mode:
                 self.exit_adjust_mode()
             self.redraw_overlays()
@@ -936,7 +961,9 @@ class ModernUI(tk.Tk):
         f = filedialog.asksaveasfilename(defaultextension=".json")
         if f:
             try:
-                self.engine.save_template(f, self.cv_img, self.mark_boxes)
+                # 优先用模板标准图裁Mark(检测矫正可能已改写cv_img)
+                src = self.template_img if self.template_img is not None else self.cv_img
+                self.engine.save_template(f, src, self.mark_boxes)
                 messagebox.showinfo("OK", "保存成功")
             except Exception as e:
                 messagebox.showerror("Err", str(e))
@@ -1003,6 +1030,7 @@ class ModernUI(tk.Tk):
     def run_detection(self):
         if self.is_locked:
             return False
+        self._detect_abort_reason = None
         task = self.var_task_order.get().strip()
         emp = self.var_emp_id.get().strip()
         path = self.var_save_path.get().strip()
@@ -1036,25 +1064,35 @@ class ModernUI(tk.Tk):
                 self.on_auto_switch()
             return False
 
-        if self.cv_img is None or not self.test_rois: return False
+        if self.cv_img is None or not self.test_rois:
+            self._detect_abort_reason = "未加载图像或未绘制待测区"
+            return False
+        mark_note = "无Mark(未矫正)"
         try:
-            # === Mark点图像物理平移校正 ===
-            if self.engine.marks:
-                matched, mark_offset = self.engine.match_marks(self.cv_img, self.var_mark_exp.get())
-                if matched:
-                    dx, dy = mark_offset
-                    logger.info(f"应用Mark点矫正，抵消偏移量: dx={dx}, dy={dy}")
+            # 兜底：UI已画Mark但引擎内无数据时，从模板标准图重建
+            if not self.engine.marks and self.mark_boxes and self.template_img is not None:
+                self.engine.set_marks(self.template_img, self.mark_boxes)
 
-                    M = np.float32([[1, 0, -dx], [0, 1, -dy]])
-                    self.cv_img = cv2.warpAffine(
-                        self.cv_img, M,
-                        (self.cv_img.shape[1], self.cv_img.shape[0]),
-                        borderValue=(255, 255, 255)
-                    )
-                    self.canvas.swap_image(self.cv_img)
-                else:
-                    logger.warning("Mark点匹配失败，使用原始图像直接检测")
-            # ==============================
+            # === Mark点对齐矫正（平移+旋转；匹配失败则中止，避免摆放偏差造成大面积误判NG） ===
+            if self.engine.marks:
+                ok_align, M, minfo = self.engine.estimate_alignment(self.cv_img, self.var_mark_exp.get())
+                if not ok_align:
+                    reason = "Mark点匹配失败：未在图像中找到Mark（摆放偏差过大/Mark被遮挡/光照变化），已中止本次检测以免误判NG"
+                    self._detect_abort_reason = reason
+                    logger.warning(f"{reason} | 匹配得分: {minfo.get('scores')}")
+                    self.lbl_status.config(text=f"❌ {reason}")
+                    if not self.current_sn and not self.auto_trigger_on:
+                        messagebox.showwarning("检测中止", reason)
+                    return False
+                h_img, w_img = self.cv_img.shape[:2]
+                logger.info(f"应用Mark点矫正: {minfo}")
+                self.cv_img = cv2.warpAffine(self.cv_img, M, (w_img, h_img), borderValue=(255, 255, 255))
+                self.canvas.swap_image(self.cv_img)
+                mark_note = f"Mark矫正dx={minfo['dx']},dy={minfo['dy']}"
+                if abs(minfo.get('angle', 0.0)) >= 0.1:
+                    mark_note += f",rot={minfo['angle']}°"
+            elif self.mark_boxes:
+                logger.warning("已绘制Mark但缺少模板图像，无法重建Mark，本次未做位置矫正")
 
             res = self.engine.detect_batch_process(
                 self.cv_img,
@@ -1068,7 +1106,7 @@ class ModernUI(tk.Tk):
             ok_cnt = sum(1 for r in res if r['type']=='product' and all(p['status']=='pass' for p in r['pins']))
             is_all_ok = (len(res) > 0 and ok_cnt == len(res))
 
-            result_txt = f"检测完成 | 全部OK的产品数: {ok_cnt} / {len(res)}"
+            result_txt = f"检测完成 | 全部OK的产品数: {ok_cnt} / {len(res)} | {mark_note}"
             logger.info(result_txt)
 
             save_detection_result(
@@ -1255,7 +1293,9 @@ class ModernUI(tk.Tk):
                 self.tmpl_boxes[self.draw_mode].append((x, y, w, h))
             elif self.draw_mode == 'mark':
                 if len(self.mark_boxes) >= 3: messagebox.showwarning("提示", "最多只能绘制3个Mark点！")
-                else: self.mark_boxes.append((x, y, w, h))
+                else:
+                    self.mark_boxes.append((x, y, w, h))
+                    self._sync_marks_from_ui()
         elif tab == 1:
             if self.draw_mode == 'test_roi_1': self.test_rois.append((x, y, w, h, '1'))
             elif self.draw_mode == 'test_roi_2': self.test_rois.append((x, y, w, h, '2'))
