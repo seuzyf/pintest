@@ -440,9 +440,70 @@ class ModernUI(tk.Tk):
         self.s_max.set(255)
         self.s_max.pack(fill="x", pady=2)
 
-        self.s_area = make_styled_scale(pc, from_=1, to=100, label="Pin 最小面积 (Min Area)", command=self._on_param_slider_changed)
+        # 独立「粗/细针面积阈值」调整块（过滤粗针侧面反光、适配高分辨率大图）
+        self.area_block = tk.Frame(
+            pc, bg=THEME["bg_input"],
+            highlightbackground=THEME["border"], highlightthickness=1,
+            padx=6, pady=5,
+        )
+        self.area_block.pack(fill="x", pady=(5, 3))
+        tk.Label(
+            self.area_block, text="面积阈值调整 (px² · 粗/细针分离)",
+            bg=THEME["bg_input"], fg=THEME["accent"],
+            font=(THEME["font_family"], 8, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        self.var_fine_area = tk.StringVar(value="10")
+        fine_hdr = tk.Frame(self.area_block, bg=THEME["bg_input"])
+        fine_hdr.pack(fill="x")
+        self.lbl_fine_area = tk.Label(
+            fine_hdr, text="细针/Pin 最小面积:",
+            bg=THEME["bg_input"], fg=THEME["fg_primary"],
+            font=(THEME["font_family"], 8),
+        )
+        self.lbl_fine_area.pack(side="left")
+        self.ent_fine_area = ttk.Entry(fine_hdr, textvariable=self.var_fine_area, width=6, justify="right")
+        self.ent_fine_area.pack(side="right")
+        self.ent_fine_area.bind("<Return>", lambda e: self._apply_area_entry("fine"))
+        self.ent_fine_area.bind("<FocusOut>", lambda e: self._apply_area_entry("fine"))
+
+        self.s_area = make_styled_scale(
+            self.area_block, from_=1, to=500, showvalue=False,
+            bg=THEME["bg_input"], troughcolor=THEME["bg_card"],
+            command=self._on_fine_area_scale,
+        )
         self.s_area.set(10)
-        self.s_area.pack(fill="x", pady=2)
+        self.s_area.pack(fill="x", pady=(1, 4))
+
+        self.var_coarse_area = tk.StringVar(value="0")
+        coarse_hdr = tk.Frame(self.area_block, bg=THEME["bg_input"])
+        coarse_hdr.pack(fill="x")
+        self.lbl_coarse_area = tk.Label(
+            coarse_hdr, text="粗针最小面积 (0=自动):",
+            bg=THEME["bg_input"], fg=THEME["fg_primary"],
+            font=(THEME["font_family"], 8),
+        )
+        self.lbl_coarse_area.pack(side="left")
+        self.ent_coarse_area = ttk.Entry(coarse_hdr, textvariable=self.var_coarse_area, width=6, justify="right")
+        self.ent_coarse_area.pack(side="right")
+        self.ent_coarse_area.bind("<Return>", lambda e: self._apply_area_entry("coarse"))
+        self.ent_coarse_area.bind("<FocusOut>", lambda e: self._apply_area_entry("coarse"))
+
+        self.s_coarse_area = make_styled_scale(
+            self.area_block, from_=0, to=3000, showvalue=False,
+            bg=THEME["bg_input"], troughcolor=THEME["bg_card"],
+            command=self._on_coarse_area_scale,
+        )
+        self.s_coarse_area.set(0)
+        self.s_coarse_area.pack(fill="x", pady=(1, 2))
+
+        self.lbl_area_stats = tk.Label(
+            self.area_block,
+            text="💡 调大粗针下限可剔除粗针侧面反光（支持直接输入更大数值）",
+            bg=THEME["bg_input"], fg=THEME["fg_muted"],
+            font=(THEME["font_family"], 7), wraplength=215, justify="left",
+        )
+        self.lbl_area_stats.pack(anchor="w", pady=(2, 0))
         self._params_dirty = False
 
         param_f = tk.Frame(pc, bg=THEME["bg_card"])
@@ -911,6 +972,18 @@ class ModernUI(tk.Tk):
         mode = raw_mode if raw_mode in ('mark_only', 'pin_grid', 'auto_cavity') else 'edge'
         raw_ch = str(self.var_channel_mode.get()).lower() if hasattr(self, 'var_channel_mode') else 'auto'
         ch_mode = raw_ch if raw_ch in ('auto', 'gray', 'g', 'b', 'r') else 'auto'
+        fine_min = int(self.s_area.get())
+        if hasattr(self, 'var_fine_area'):
+            try:
+                fine_min = max(1, int(round(float(self.var_fine_area.get().strip()))))
+            except Exception:
+                pass
+        coarse_min = int(self.s_coarse_area.get()) if hasattr(self, 's_coarse_area') else 0
+        if hasattr(self, 'var_coarse_area'):
+            try:
+                coarse_min = max(0, int(round(float(self.var_coarse_area.get().strip()))))
+            except Exception:
+                pass
         return {
             "edge_thresh": edge_t,
             "pin_thresh_min": p_min,
@@ -918,7 +991,8 @@ class ModernUI(tk.Tk):
             # 保留旧键名以向后兼容旧版模板/程序文件
             "thresh_min": p_min,
             "thresh_max": p_max,
-            "area_min": int(self.s_area.get()),
+            "area_min": fine_min,
+            "coarse_area_min": coarse_min,
             "edge_min_len": int(self.s_edge_min_len.get()),
             "locate_mode": mode,
             "grid_angle_refine": bool(self.var_grid_angle_refine.get()) if hasattr(self, 'var_grid_angle_refine') else True,
@@ -945,6 +1019,105 @@ class ModernUI(tk.Tk):
                 self.btn_frame_2.config(text="🖊️ 基准框 [2]")
                 self.btn_pin_2.config(text="🖊️ Pin区 [2]")
 
+            if hasattr(self, 'lbl_fine_area'):
+                if mode in ('pin_grid', 'auto_cavity'):
+                    self.lbl_fine_area.config(text="细针最小面积:")
+                else:
+                    self.lbl_fine_area.config(text="Pin 最小面积:")
+
+    def _set_area_widget(self, kind, val):
+        if kind == 'fine':
+            v = max(1, int(round(float(val))))
+            cur_to = int(float(self.s_area.cget("to")))
+            if v > cur_to:
+                self.s_area.config(to=max(v, int(cur_to * 1.5)))
+            self.s_area.set(v)
+            if hasattr(self, 'var_fine_area'):
+                self.var_fine_area.set(str(v))
+        else:
+            if not hasattr(self, 's_coarse_area'):
+                return
+            v = max(0, int(round(float(val))))
+            cur_to = int(float(self.s_coarse_area.cget("to")))
+            if v > cur_to:
+                self.s_coarse_area.config(to=max(v, int(cur_to * 1.5)))
+            self.s_coarse_area.set(v)
+            if hasattr(self, 'var_coarse_area'):
+                self.var_coarse_area.set(str(v))
+
+    def _on_fine_area_scale(self, v=None):
+        if hasattr(self, 'var_fine_area'):
+            try:
+                self.var_fine_area.set(str(max(1, int(round(float(v if v is not None else self.s_area.get()))))))
+            except Exception:
+                pass
+        self._on_param_slider_changed(v)
+
+    def _on_coarse_area_scale(self, v=None):
+        if hasattr(self, 'var_coarse_area'):
+            try:
+                self.var_coarse_area.set(str(max(0, int(round(float(v if v is not None else self.s_coarse_area.get()))))))
+            except Exception:
+                pass
+        self._on_param_slider_changed(v)
+
+    def _apply_area_entry(self, kind):
+        prev_sync = getattr(self, '_syncing_params', False)
+        self._syncing_params = True
+        try:
+            if kind == 'fine':
+                raw = self.var_fine_area.get().strip()
+                try:
+                    val = max(1, int(round(float(raw))))
+                except Exception:
+                    val = max(1, int(self.s_area.get()))
+                self._set_area_widget('fine', val)
+            else:
+                raw = self.var_coarse_area.get().strip()
+                try:
+                    val = max(0, int(round(float(raw))))
+                except Exception:
+                    val = max(0, int(self.s_coarse_area.get()))
+                self._set_area_widget('coarse', val)
+        finally:
+            self._syncing_params = prev_sync
+        if not prev_sync:
+            self._params_dirty = True
+            self.upd_view()
+
+    def _refresh_area_stats_label(self):
+        if not hasattr(self, 'lbl_area_stats'):
+            return
+        parts = []
+        for tid in ('1', '2'):
+            tmpl = self.engine.templates.get(tid)
+            if not isinstance(tmpl, dict):
+                continue
+            f_areas = []
+            grid = tmpl.get('grid') or {}
+            for cell in (grid.get('cells') or []):
+                a = cell.get('area')
+                if a is not None and a > 0:
+                    f_areas.append(float(a))
+            c_areas = [float(cp['area']) for cp in (tmpl.get('coarse_pins') or []) if cp.get('area', 0) > 0]
+            segs = []
+            if f_areas:
+                segs.append(f"细{int(round(min(f_areas)))}~{int(round(max(f_areas)))}")
+            if c_areas:
+                segs.append(f"粗{int(round(min(c_areas)))}~{int(round(max(c_areas)))}")
+            if segs:
+                parts.append(f"T{tid}: " + " | ".join(segs))
+        if parts:
+            self.lbl_area_stats.config(
+                text="实测面积(px²): " + " ; ".join(parts),
+                fg=THEME["fg_secondary"],
+            )
+        else:
+            self.lbl_area_stats.config(
+                text="💡 调大粗针下限可剔除粗针侧面反光（支持直接输入更大数值）",
+                fg=THEME["fg_muted"],
+            )
+
     def _sync_params_to_ui(self, params):
         if not isinstance(params, dict):
             return
@@ -963,7 +1136,8 @@ class ModernUI(tk.Tk):
                     "pin_thresh_max", params.get("thresh_max", params.get("s_max", 255))
                 ))))
             if "area_min" in params or "s_area" in params:
-                self.s_area.set(int(round(params.get("area_min", params.get("s_area", 10)))))
+                self._set_area_widget('fine', params.get("area_min", params.get("s_area", 10)))
+            self._set_area_widget('coarse', params.get("coarse_area_min", 0) or 0)
             if "edge_min_len" in params:
                 self.s_edge_min_len.set(int(round(params.get("edge_min_len", 20))))
             # 旧版模板/程序未记录 locate_mode 时默认恢复为 edge，避免残留上次状态
@@ -1017,21 +1191,24 @@ class ModernUI(tk.Tk):
                     {'box': list(m['box']), 'img_b64': m['img_b64']}
                     for m in self.engine.marks if 'img_b64' in m
                 ]
+            cur_p = self._get_current_algo_params()
             prog_data = {
                 "templates": self.engine.templates,
                 "test_rois": self.test_rois,
                 "params": {
-                    "edge_thresh": self.s_edge_thresh.get(),
-                    "pin_thresh_min": self.s_min.get(),
-                    "pin_thresh_max": self.s_max.get(),
-                    "locate_mode": self.var_locate_mode.get(),
-                    "grid_angle_refine": bool(self.var_grid_angle_refine.get()),
-                    "channel_mode": self.var_channel_mode.get(),
-                    "pin_health_check": bool(self.var_pin_health_check.get()),
-                    "s_min": self.s_min.get(),
-                    "s_max": self.s_max.get(),
-                    "s_area": self.s_area.get(),
-                    "edge_min_len": self.s_edge_min_len.get(),
+                    "edge_thresh": cur_p["edge_thresh"],
+                    "pin_thresh_min": cur_p["pin_thresh_min"],
+                    "pin_thresh_max": cur_p["pin_thresh_max"],
+                    "locate_mode": cur_p["locate_mode"],
+                    "grid_angle_refine": cur_p["grid_angle_refine"],
+                    "channel_mode": cur_p["channel_mode"],
+                    "pin_health_check": cur_p["pin_health_check"],
+                    "area_min": cur_p["area_min"],
+                    "coarse_area_min": cur_p["coarse_area_min"],
+                    "s_min": cur_p["pin_thresh_min"],
+                    "s_max": cur_p["pin_thresh_max"],
+                    "s_area": cur_p["area_min"],
+                    "edge_min_len": cur_p["edge_min_len"],
                     "dist_thresh": self.var_dist_thresh.get(),
                     "pixel_size": self.var_pixel_size.get(),
                     "save_path": self.var_save_path.get(),
@@ -1083,6 +1260,7 @@ class ModernUI(tk.Tk):
                 self._tmpl_undo_stack.clear()
                 self.last_mark_info = None
                 self._update_mark_status_label()
+                self._refresh_area_stats_label()
                 self.redraw_overlays()
                 messagebox.showinfo("成功", f"程序加载成功（Mark点: {len(self.engine.marks)}个），请直接输入任务令与工号进行检测！")
                 self.lbl_status.config(text=f"程序全部参数与模板已复原 | Mark点: {len(self.engine.marks)}个")
@@ -1562,7 +1740,7 @@ class ModernUI(tk.Tk):
             if pv == 'tophat':
                 ch_mode = self.var_channel_mode.get() if hasattr(self, 'var_channel_mode') else 'auto'
                 pin_gray, _ = self.engine.select_pin_gray(self.cv_img, channel_mode=ch_mode)
-                est_r = max(2.5, min(12.0, min(pin_gray.shape[:2]) * 0.02))
+                est_r = max(2.5, min(80.0, min(pin_gray.shape[:2]) * 0.02))
                 th = self.engine.compute_tophat(pin_gray, pin_radius_px=est_r)
                 # 线性拉伸增强视觉可读性，方便一眼看清弱针信噪比
                 b = cv2.normalize(th, None, 0, 255, cv2.NORM_MINMAX)
@@ -1645,6 +1823,7 @@ class ModernUI(tk.Tk):
             self.mark_boxes = [m['box'] for m in self.engine.marks]
             self.last_mark_info = None
             self._update_mark_status_label()
+            self._refresh_area_stats_label()
             auto_cnt = self._auto_sync_test_rois_from_templates()
             if self.adjust_mode:
                 self.exit_adjust_mode()
@@ -1678,6 +1857,7 @@ class ModernUI(tk.Tk):
                 ref_tmpl = self.engine.templates.get('1') or self.engine.templates.get('2')
                 if isinstance(ref_tmpl, dict) and isinstance(ref_tmpl.get('params'), dict):
                     self._sync_params_to_ui(ref_tmpl['params'])
+                self._refresh_area_stats_label()
                 # 当前无检测框时，自动带出模板基准框，省去手动点“模板1/2框”
                 if not self.test_rois:
                     auto_cnt = self._auto_sync_test_rois_from_templates()
