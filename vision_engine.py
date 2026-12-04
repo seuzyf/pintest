@@ -803,16 +803,20 @@ class VisionEngine:
     def _generate_pin_grid_template(self, img, clipped_frames, pin_boxes, tmpl_params, pin_min, pin_max):
         """生成「粗针Mark + 细针标准网格」模板。"""
         h_img, w_img = img.shape[:2]
-        area_min = float(tmpl_params.get('area_min', 10))
+        area_min = max(1.0, float(tmpl_params.get('area_min', 10)))
+        user_coarse_min = max(0.0, float(tmpl_params.get('coarse_area_min', 0) or 0))
+        coarse_area_min = user_coarse_min if user_coarse_min > 0.0 else area_min
+        tmpl_params['area_min'] = int(round(area_min))
+        tmpl_params['coarse_area_min'] = int(round(user_coarse_min))
         tmpl_params['grid_angle_refine'] = bool(tmpl_params.get('grid_angle_refine', True))
 
         if not clipped_frames:
             raise ValueError("粗针网格模式下请先绘制「粗针Mark区」")
 
-        # 1. 提取粗针 Mark 候选（去重）
+        # 1. 提取粗针 Mark 候选（使用独立的粗针最小面积，过滤粗针侧面反光碎点并去重）
         raw_coarse = []
         for fx, fy, fw, fh in clipped_frames:
-            cands = self._find_pins_with_centroids(img[fy:fy + fh, fx:fx + fw], pin_min, pin_max, area_min)
+            cands = self._find_pins_with_centroids(img[fy:fy + fh, fx:fx + fw], pin_min, pin_max, coarse_area_min)
             for it in cands:
                 bx, by, bw, bh = it['box']
                 cx, cy = fx + it['cx'], fy + it['cy']
@@ -828,7 +832,7 @@ class VisionEngine:
         if not raw_coarse:
             raise ValueError(
                 f"「粗针Mark区」内未提取到粗针（请检查 Pin 阈值 {int(round(pin_min))}~{int(round(pin_max))} "
-                f"与 最小面积={int(round(area_min))}，可切换「Pin二值」预览确认）"
+                f"与 粗针最小面积={int(round(coarse_area_min))}，可切换「Pin」预览确认）"
             )
 
         # 若粗针框不小心扫到大片金属外框反光（面积 > 5×中位面积），自动过滤
@@ -999,11 +1003,12 @@ class VisionEngine:
         return img[:, :, best[2]].copy(), best[0]
 
     @classmethod
-    def select_pin_gray(cls, img, roi_mask=None, channel_mode='auto'):
+    def select_pin_gray(cls, img, roi_mask=None, channel_mode='auto', preferred_channel=None):
         """
-        为腔内 Pin 针提取选择信噪比最高的灰度通道。
-        - 'auto': 若图像中性或单通道则用标准灰度；否则比较 B/G/R/Gray 在腔内的
-          (p99.5 - p50) 与鲁棒噪声 MAD 比值，并对 G 通道给予轻微 Bayer 锐度加权（1.06x）。
+        为腔内 Pin 针提取选择信噪比最高的灰度通道（不假设固定色偏）。
+        优先采用增益单调动态跨度评分，避免偏暗弱通道因底噪/塑胶起伏同步变小而反超主亮通道；
+        对 G 通道给予轻微 Bayer 锐度加权（1.06x）；若提供 preferred_channel，
+        在评分接近时保持与模板一致的通道，仅在光源色偏明显变化时自动切换。
         返回: (gray_u8, ch_name)
         """
         if img is None or img.size == 0:
@@ -1022,6 +1027,7 @@ class VisionEngine:
             return gray, 'gray'
 
         valid_mask = (roi_mask > 0) if (roi_mask is not None and np.any(roi_mask > 0)) else None
+        pref = str(preferred_channel or '').strip()
         candidates = [
             ('gray', gray, 1.04),
             ('G', img[:, :, 1], 1.06),  # RGGB Bayer 绿像素密度 2x，细针更锐利
@@ -1038,16 +1044,19 @@ class VisionEngine:
                 vals = arr[::step, ::step].ravel()
             if vals.size < 16:
                 continue
+            if vals.size > 120000:
+                stride = max(1, vals.size // 120000)
+                vals = vals[::stride]
             vf = vals.astype(np.float32)
             p50 = float(np.median(vf))
-            # 稀疏细针可能仅占腔内 0.1%~1% 像素，取 p99.6 与 p99.9 混合更准确反映真实针尖对比度
-            p996 = float(np.percentile(vf, 99.6))
-            p999 = float(np.percentile(vf, 99.9))
-            p_hi = 0.5 * (p996 + p999)
+            # 混合 p99.5/p99.8/p99.9：既覆盖细针主体，也能捕捉极稀疏小针(0.1%面积)
+            p995, p998, p999 = [float(x) for x in np.percentile(vf, [99.5, 99.8, 99.9])]
+            p_hi = 0.35 * p995 + 0.35 * p998 + 0.30 * p999
             span = max(0.0, p_hi - p50)
             mad = float(np.median(np.abs(vf - p50))) * 1.4826
-            # 综合绝对动态跨度与信噪比（mad 下限 6.0 防止偏暗弱通道因底噪数值小而被虚假放大）
-            score = (span / max(mad, 6.0)) * np.sqrt(max(span, 1.0)) * bonus
+            # 增益单调评分：同比例衰减的暗通道不会因 mad 同步缩小而反超主亮通道
+            pref_bonus = 1.12 if (pref and name == pref) else 1.0
+            score = ((span ** 1.5) / max(span + 2.0 * mad, 1.0)) * bonus * pref_bonus
             if score > best_score:
                 best_score = score
                 best_name = name
@@ -1056,16 +1065,39 @@ class VisionEngine:
 
     @staticmethod
     def compute_tophat(gray, pin_radius_px=4.0):
-        """形态学白顶帽（局部背景扣除）：消除光照不均/暗角/塑胶底色漂移，突出局部小亮点针尖。"""
+        """
+        尺度不变形态学白顶帽（局部背景扣除）：消除光照不均/暗角/塑胶底色漂移，突出局部小亮点针尖。
+        对高分辨率大图自动采用降采样开运算估背景，既支持超高分辨率粗大功率针不空心，又提速 5~10 倍。
+        """
         if gray is None or gray.size == 0:
             return gray
         if len(gray.shape) == 3:
             gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
-        k = int(round(max(7.0, min(51.0, float(pin_radius_px) * 4.5))))
-        if k % 2 == 0:
-            k += 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        return cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        pr = max(1.5, float(pin_radius_px))
+        h, w = gray.shape[:2]
+        if pr > 6.0 and min(h, w) >= 120:
+            ds = min(1.0, 6.0 / pr)
+            sw = max(24, int(round(w * ds)))
+            sh = max(24, int(round(h * ds)))
+            small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+            k_ds = int(round(max(7.0, min(35.0, pr * ds * 4.5))))
+            if k_ds % 2 == 0:
+                k_ds += 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_ds, k_ds))
+            bg_small = cv2.morphologyEx(small, cv2.MORPH_OPEN, kernel)
+            bg_up = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            th = cv2.subtract(gray, bg_up)
+        else:
+            k = int(round(max(7.0, min(51.0, pr * 4.5))))
+            if k % 2 == 0:
+                k += 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            th = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        # 高分辨率下轻微高斯平滑，融合单颗金属针尖表面机加工微纹理产生的分裂噪点
+        if pr >= 9.0:
+            sig = float(np.clip((pr - 7.0) * 0.14, 0.5, 1.8))
+            th = cv2.GaussianBlur(th, (0, 0), sigmaX=sig, sigmaY=sig)
+        return th
 
     @staticmethod
     def _estimate_corner_fov_mask(img):
@@ -1154,6 +1186,48 @@ class VisionEngine:
                 ox, oy = rx, ry
 
         wh, ww = work.shape[:2]
+        # 超大工业相机图像（如 5MP~50MP）：先在 <=1200px 降采样图上做粗找腔（提速 ~10x），
+        # 随后由 fit_cavity_edges_caliper 在原始全分辨率上做亚像素四边精拟合。
+        if max(ww, wh) > 1400:
+            ds = 1200.0 / float(max(ww, wh))
+            work_ds = cv2.resize(
+                work,
+                (max(32, int(round(ww * ds))), max(32, int(round(wh * ds)))),
+                interpolation=cv2.INTER_AREA,
+            )
+            tpl_ds = None
+            if tmpl_cavity:
+                tpl_ds = dict(tmpl_cavity)
+                tpl_ds['cx'] = (float(tmpl_cavity['cx']) - ox) * ds
+                tpl_ds['cy'] = (float(tmpl_cavity['cy']) - oy) * ds
+                tpl_ds['w'] = float(tmpl_cavity['w']) * ds
+                tpl_ds['h'] = float(tmpl_cavity['h']) * ds
+            res_ds = self.find_complete_cavity(
+                work_ds, tmpl_cavity=tpl_ds, channel_mode=channel_mode,
+                max_angle_deg=max_angle_deg, roi_hint=None
+            )
+            if res_ds is None:
+                return None
+            inv = 1.0 / ds
+            bx_d, by_d, bw_d, bh_d = res_ds['box']
+            res_ds['cx'] = float(res_ds['cx']) * inv + ox
+            res_ds['cy'] = float(res_ds['cy']) * inv + oy
+            res_ds['w'] = float(res_ds['w']) * inv
+            res_ds['h'] = float(res_ds['h']) * inv
+            res_ds['box'] = (
+                int(round(bx_d * inv)) + ox,
+                int(round(by_d * inv)) + oy,
+                max(1, int(round(bw_d * inv))),
+                max(1, int(round(bh_d * inv))),
+            )
+            res_ds['quad'] = [[float(px) * inv + ox, float(py) * inv + oy] for px, py in res_ds['quad']]
+            if res_ds.get('contour') is not None:
+                cnt_f = res_ds['contour'].astype(np.float64) * inv
+                cnt_f[:, :, 0] += ox
+                cnt_f[:, :, 1] += oy
+                res_ds['contour'] = np.round(cnt_f).astype(np.int32)
+            return res_ds
+
         shell_gray, shell_ch = self.select_shell_gray(work, channel_mode=channel_mode)
         fov_mask, has_vignette = self._estimate_corner_fov_mask(work)
 
@@ -1436,7 +1510,7 @@ class VisionEngine:
             'right':  _sample_wall(rh0, 0.5 * rw0, vx, vy,  ux,  uy),
         }
 
-        tol = max(1.2, min(2.5, 0.015 * min(rw0, rh0)))
+        tol = max(1.2, min(8.0, 0.008 * min(rw0, rh0)))
         d_theta_list = []
         d_weight_list = []
         wall_fits = {}
@@ -1558,6 +1632,67 @@ class VisionEngine:
         return rect_img, M, M_inv
 
     @staticmethod
+    def _exclude_wall_connected_tabs(rect_img, interior_mask, cav_w, cav_h):
+        """
+        剔除与外圈亮铝框连通并向腔内伸出的金属弹片/卡扣反光（如上下壁居中/偏侧弹片），
+        只作用于距腔壁 18% 以内的边缘带，绝不影响内部孤立 Pin 针。
+        """
+        if rect_img is None or interior_mask is None or not np.any(interior_mask):
+            return interior_mask
+        rh, rw = rect_img.shape[:2]
+        gray = cv2.cvtColor(rect_img, cv2.COLOR_BGR2GRAY) if len(rect_img.shape) == 3 else rect_img
+        in_vals = gray[interior_mask > 0]
+        if in_vals.size < 16:
+            return interior_mask
+        step = max(1, in_vals.size // 40000)
+        in_p50 = float(np.median(in_vals[::step]))
+
+        # 铝框外缘矩形（以旋正图中心为腔心）
+        wx1 = max(0, int(round(rw * 0.5 - 0.5 * cav_w)))
+        wy1 = max(0, int(round(rh * 0.5 - 0.5 * cav_h)))
+        wx2 = min(rw, int(round(rw * 0.5 + 0.5 * cav_w)))
+        wy2 = min(rh, int(round(rh * 0.5 + 0.5 * cav_h)))
+        wall_seed = np.ones((rh, rw), dtype=bool)
+        s_in = max(2, int(round(0.015 * min(cav_w, cav_h))))
+        if (wx2 - s_in) > (wx1 + s_in) and (wy2 - s_in) > (wy1 + s_in):
+            wall_seed[wy1 + s_in:wy2 - s_in, wx1 + s_in:wx2 - s_in] = False
+        rim_vals = gray[wall_seed]
+        if rim_vals.size < 16:
+            return interior_mask
+        r_step = max(1, rim_vals.size // 40000)
+        rim_hi = float(np.percentile(rim_vals[::r_step], 90))
+        if rim_hi - in_p50 < 50.0:
+            return interior_mask
+
+        # 仅允许在距腔壁 max_depth 以内追踪弹片，防止极端图像误伤内部针群
+        max_depth = max(4, int(round(0.18 * min(cav_w, cav_h))))
+        band = np.ones((rh, rw), dtype=bool)
+        if (wx2 - max_depth) > (wx1 + max_depth) and (wy2 - max_depth) > (wy1 + max_depth):
+            band[wy1 + max_depth:wy2 - max_depth, wx1 + max_depth:wx2 - max_depth] = False
+
+        # 略低的连通阈值，保证金属弹片根部轻微阴影/倒角仍与外框连成一体
+        thr_tab = in_p50 + 0.36 * (rim_hi - in_p50)
+        bright = ((gray.astype(np.float32) >= thr_tab) & band).astype(np.uint8)
+        # 轻度闭运算桥接 1~3px 弹片根部暗缝
+        ck = max(3, min(11, int(round(min(cav_w, cav_h) * 0.016)) | 1))
+        bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((ck, ck), np.uint8))
+        n_lbl, labels = cv2.connectedComponents(bright, connectivity=8)
+        if n_lbl <= 1:
+            return interior_mask
+        seed_lbls = np.unique(labels[wall_seed & (labels > 0)])
+        if seed_lbls.size == 0:
+            return interior_mask
+        tab_mask = np.isin(labels, seed_lbls).astype(np.uint8) * 255
+        dil_r = max(2, min(14, int(round(0.012 * min(cav_w, cav_h)))))
+        tab_mask = cv2.dilate(tab_mask, np.ones((2 * dil_r + 1, 2 * dil_r + 1), np.uint8))
+        out_mask = interior_mask.copy()
+        out_mask[tab_mask > 0] = 0
+        # 安全兜底：若误清掉超过 50% 有效区域则回退原掩膜
+        if cv2.countNonZero(out_mask) < 0.5 * cv2.countNonZero(interior_mask):
+            return interior_mask
+        return out_mask
+
+    @staticmethod
     def _apply_affine_pts(M, pts):
         """pts: (N, 2) -> (N, 2) 浮点坐标变换。"""
         p = np.asarray(pts, dtype=np.float64)
@@ -1580,9 +1715,12 @@ class VisionEngine:
         rh, rw = tophat_img.shape[:2]
         valid = (interior_mask > 0) if interior_mask is not None else np.ones((rh, rw), dtype=bool)
         s_valid = (stats_mask > 0) if (stats_mask is not None and np.any(stats_mask > 0)) else valid
-        vals = tophat_img[s_valid].astype(np.float64)
+        vals = tophat_img[s_valid]
         if vals.size < 16:
             return []
+        if vals.size > 150000:
+            vals = vals[::max(1, vals.size // 150000)]
+        vals = vals.astype(np.float64)
         bg = float(np.median(vals))
         mad = float(np.median(np.abs(vals - bg))) * 1.4826
         sigma = max(mad, 2.0)
@@ -1667,13 +1805,35 @@ class VisionEngine:
                 'aspect': float(aspect),
                 'roundness': float(roundness),
             })
+        # 剔除紧贴大尺寸功率粗针边缘倒角的微小卫星反光碎点（绝不影响相邻独立 Pin）
+        if len(results) >= 2:
+            order = sorted(range(len(results)), key=lambda i: results[i]['area'], reverse=True)
+            kept = []
+            for i in order:
+                bi = results[i]
+                is_sat = False
+                for kj in kept:
+                    if bi['area'] >= 0.28 * kj['area']:
+                        continue
+                    kx, ky, kw, kh = kj['box']
+                    pad_s = max(4.0, 0.45 * max(kw, kh))
+                    if (kx - pad_s) <= bi['cx'] <= (kx + kw + pad_s) and (ky - pad_s) <= bi['cy'] <= (ky + kh + pad_s):
+                        is_sat = True
+                        break
+                if not is_sat:
+                    kept.append(bi)
+            results = kept
         return results
 
     @staticmethod
-    def _measure_pin_in_window(tophat_img, interior_mask, ex, ey, win_r, tpl_meta, global_sigma=2.5, snr_k=3.2):
+    def _measure_pin_in_window(
+        tophat_img, interior_mask, ex, ey, win_r, tpl_meta,
+        global_sigma=2.5, snr_k=3.2, min_area_override=0.0
+    ):
         """
         在理论坐标 (ex, ey) 的局部小窗内用自适应局部背景扣除 + 软权重高斯质心精测单颗针。
         即使针尖因轻度折弯变暗，也会尽量检出并如实返回较低的 snr 供健康度判定。
+        min_area_override > 0 时额外强制单针最小核心面积下限（用于防止粗针窗误吸附侧面反光碎点）。
         """
         rh, rw = tophat_img.shape[:2]
         r_i = max(3, int(np.ceil(win_r)))
@@ -1710,6 +1870,8 @@ class VisionEngine:
 
         ph, pw = patch.shape
         a_floor = max(1.0, 0.18 * tpl_area) if tpl_area >= 5.0 else 1.0
+        if float(min_area_override) > 0.0:
+            a_floor = max(a_floor, float(min_area_override))
         a_ceil = max(tpl_area * 5.0, tpl_area + 40.0)
         max_asp = max(3.6, tpl_aspect * 2.4)
         best = None
@@ -1767,6 +1929,8 @@ class VisionEngine:
             gx, gy = x1 + lcx, y1 + lcy
             dist_px = float(np.hypot(gx - ex, gy - ey))
             if dist_px > win_r * 1.08:
+                continue
+            if float(min_area_override) > 0.0 and core_area < float(min_area_override) * 0.85:
                 continue
             snr = float(peak / max(global_sigma, 1.5))
             area_ratio = float(core_area / max(tpl_area, 1.0))
@@ -1885,7 +2049,11 @@ class VisionEngine:
         h_img, w_img = img.shape[:2]
         channel_mode = str(tmpl_params.get('channel_mode', 'auto')).lower()
         max_angle_deg = float(tmpl_params.get('max_angle_deg', 15.0))
-        area_min = float(tmpl_params.get('area_min', 1))
+        area_min = max(1.0, float(tmpl_params.get('area_min', 1)))
+        user_coarse_min = max(0.0, float(tmpl_params.get('coarse_area_min', 0) or 0))
+        coarse_area_min = user_coarse_min if user_coarse_min > 0.0 else area_min
+        tmpl_params['area_min'] = int(round(area_min))
+        tmpl_params['coarse_area_min'] = int(round(user_coarse_min))
         snr_k = float(tmpl_params.get('tophat_snr_k', 3.6))
 
         # 若用户画了框，先全图找腔；若全图找到多个或略偏，用画框范围校验
@@ -1910,9 +2078,10 @@ class VisionEngine:
         iy2 = min(rh, int(round(pad + cav_h - wall_margin)))
         interior_mask = np.zeros((rh, rw), dtype=np.uint8)
         interior_mask[iy1:iy2, ix1:ix2] = 255
+        interior_mask = self._exclude_wall_connected_tabs(rect_img, interior_mask, cav_w, cav_h)
 
         pin_gray, pin_ch = self.select_pin_gray(rect_img, roi_mask=interior_mask, channel_mode=channel_mode)
-        est_pin_r = max(2.0, min(14.0, min(cav_w, cav_h) * 0.032))
+        est_pin_r = max(2.0, min(80.0, min(cav_w, cav_h) * 0.032))
         tophat = self.compute_tophat(pin_gray, pin_radius_px=est_pin_r)
 
         clipped_pins = []
@@ -1931,6 +2100,26 @@ class VisionEngine:
                 cv2.fillConvexPoly(m, rc, 255)
             return m
 
+        def _mask_out_coarse_zone(base_mask, c_list, pad_r):
+            """屏蔽粗针周边与粗针簇包围区，防止粗针侧面反光在 0 框模式或二次补提时被误当成细针。"""
+            m_out = base_mask.copy()
+            if not c_list:
+                return m_out
+            for cb in c_list:
+                cbx, cby, cbw, cbh = cb['box']
+                pr_i = max(int(round(pad_r)), int(round(0.65 * max(cbw, cbh))))
+                m_out[max(0, cby - pr_i):min(rh, cby + cbh + pr_i),
+                      max(0, cbx - pr_i):min(rw, cbx + cbw + pr_i)] = 0
+            if len(c_list) >= 2:
+                dims = [max(cb['box'][2], cb['box'][3]) for cb in c_list]
+                zp = max(int(round(pad_r)), int(round(0.55 * float(np.median(dims)))))
+                zx1 = max(0, min(cb['box'][0] for cb in c_list) - zp)
+                zy1 = max(0, min(cb['box'][1] for cb in c_list) - zp)
+                zx2 = min(rw, max(cb['box'][0] + cb['box'][2] for cb in c_list) + zp)
+                zy2 = min(rh, max(cb['box'][1] + cb['box'][3] for cb in c_list) + zp)
+                m_out[zy1:zy2, zx1:zx2] = 0
+            return m_out
+
         max_pin_area = max(60.0, 0.045 * cav_w * cav_h)
         auto_split_used = False
         if clipped_pins:
@@ -1946,7 +2135,7 @@ class VisionEngine:
                 if not np.any(c_mask):
                     c_mask = _boxes_to_rect_mask(clipped_frames)
                 coarse_blobs = self._extract_tophat_blobs(
-                    tophat, c_mask, a_min=area_min, snr_k=snr_k, max_aspect=3.8,
+                    tophat, c_mask, a_min=coarse_area_min, snr_k=snr_k, max_aspect=3.8,
                     min_delta=10.0, max_area=max_pin_area * 2.0, rel_frac=0.48, stats_mask=interior_mask
                 )
             else:
@@ -1965,13 +2154,62 @@ class VisionEngine:
             if len(all_blobs) < 2:
                 raise ValueError(
                     f"已自动定位到腔体({int(round(cav_w))}×{int(round(cav_h))}px, ch={pin_ch})，但腔内仅检出 {len(all_blobs)} 颗有效 Pin。"
-                    "请调小「Pin 最小面积」或手动框选 Pin 区重试。"
+                    "请调小「细针最小面积」或手动框选 Pin 区重试。"
                 )
-            coarse_blobs, fine_blobs = self._auto_split_coarse_fine(all_blobs)
+            if user_coarse_min > area_min:
+                # 用户显式设置了粗针最小面积：直接按阈值分离粗针，并清除粗针区内所有小于该阈值的侧面反光
+                c_cand = [b for b in all_blobs if b['area'] >= user_coarse_min]
+                f_cand = [b for b in all_blobs if b['area'] < user_coarse_min]
+                if c_cand and f_cand:
+                    cz_mask = _mask_out_coarse_zone(interior_mask, c_cand, max(4.0, est_pin_r * 0.9))
+                    f_clean = [
+                        b for b in f_cand
+                        if cz_mask[int(np.clip(round(b['cy']), 0, rh - 1)), int(np.clip(round(b['cx']), 0, rw - 1))] > 0
+                    ]
+                    if f_clean:
+                        coarse_blobs, fine_blobs = c_cand, f_clean
+                    else:
+                        coarse_blobs, fine_blobs = [], all_blobs
+                elif c_cand and not f_cand:
+                    coarse_blobs, fine_blobs = [], c_cand
+                else:
+                    coarse_blobs, fine_blobs = self._auto_split_coarse_fine(all_blobs)
+            else:
+                coarse_blobs, fine_blobs = self._auto_split_coarse_fine(all_blobs)
+            # 当分出高亮饱和粗针时，屏蔽整个粗针区后按细针自身动态范围做二次补提，
+            # 既防止过曝大刀片压暗真实细针，又绝不把粗针侧面反光补提为细针
+            if coarse_blobs and fine_blobs:
+                fine_only_mask = _mask_out_coarse_zone(interior_mask, coarse_blobs, max(4.0, est_pin_r * 0.9))
+                c_min_a = min(b['area'] for b in coarse_blobs)
+                f_med_a = float(np.median([b['area'] for b in fine_blobs]))
+                f_max_a = max(f_med_a * 3.2, 0.72 * c_min_a)
+                if user_coarse_min > area_min:
+                    f_max_a = min(f_max_a, user_coarse_min - 1e-3)
+                fine_2 = self._extract_tophat_blobs(
+                    tophat, fine_only_mask, a_min=area_min, snr_k=max(3.2, snr_k),
+                    max_aspect=3.2, min_delta=14.0, max_area=min(max_pin_area, max(area_min, f_max_a)),
+                    rel_frac=0.38, reject_mask_border=True
+                )
+                if len(fine_2) >= len(fine_blobs) and len(fine_2) <= max(len(fine_blobs) * 3, len(fine_blobs) + 24):
+                    f_tol = max(4.0, est_pin_r * 1.1)
+                    a_low_2 = max(float(area_min), 0.42 * f_med_a) if f_med_a >= 8.0 else float(area_min)
+                    f_pk_med = float(np.median([b['peak'] for b in fine_blobs]))
+                    pk_low_2 = max(20.0, 0.50 * f_pk_med)
+                    ex_pts = np.array([[b['cx'], b['cy']] for b in fine_blobs], dtype=np.float64)
+                    added = 0
+                    for nb in fine_2:
+                        if nb['area'] < a_low_2 or nb['peak'] < pk_low_2 or nb['snr'] < 4.5:
+                            continue
+                        d_ex = float(np.min(np.hypot(ex_pts[:, 0] - nb['cx'], ex_pts[:, 1] - nb['cy'])))
+                        if d_ex > f_tol:
+                            fine_blobs.append(nb)
+                            added += 1
+                    if added > 0 and len(fine_blobs) > len(ex_pts) * 3.0:
+                        fine_blobs = fine_blobs[:len(ex_pts)]
             auto_split_used = True
 
         if not fine_blobs:
-            raise ValueError(f"腔内未提取到有效 Pin（通道={pin_ch}，最小面积={int(area_min)}）")
+            raise ValueError(f"腔内未提取到有效细针 Pin（通道={pin_ch}，细针最小面积={int(round(area_min))}）")
 
         # 记录整体腔体参考中心（原图坐标系）：有粗针用粗针质心，否则用腔体中心
         def _rect_blob_to_orig(b):
@@ -2132,7 +2370,8 @@ class VisionEngine:
         params = tmpl_data.get('params') or {}
         channel_mode = str(params.get('channel_mode', 'auto')).lower()
         max_angle_deg = float(params.get('max_angle_deg', 15.0))
-        area_min = float(params.get('area_min', 1))
+        area_min = max(1.0, float(params.get('area_min', 1)))
+        user_coarse_min = max(0.0, float(params.get('coarse_area_min', 0) or 0))
         snr_k = float(params.get('tophat_snr_k', 3.6))
         health_on = bool(params.get('pin_health_check', True))
         snr_min_ratio = float(params.get('snr_min_ratio', 0.42))
@@ -2179,19 +2418,29 @@ class VisionEngine:
         iy2 = min(rh, int(np.ceil(rh * 0.5 + hh_in)))
         interior_mask = np.zeros((rh, rw), dtype=np.uint8)
         interior_mask[iy1:iy2, ix1:ix2] = 255
+        interior_mask = self._exclude_wall_connected_tabs(rect_img, interior_mask, det_pose['w'], det_pose['h'])
 
-        # 通道选择掩膜与建模完全一致（使用完整 wall_margin，避免亮铝壁弹片污染通道评分）
+        # 通道选择掩膜与建模完全一致（使用完整 wall_margin + 弹片屏蔽，避免亮铝壁弹片污染通道评分）
         cx1 = max(0, int(np.floor(rw * 0.5 - max(4.0, 0.5 * det_pose['w'] - wall_margin))))
         cy1 = max(0, int(np.floor(rh * 0.5 - max(4.0, 0.5 * det_pose['h'] - wall_margin))))
         cx2 = min(rw, int(np.ceil(rw * 0.5 + max(4.0, 0.5 * det_pose['w'] - wall_margin))))
         cy2 = min(rh, int(np.ceil(rh * 0.5 + max(4.0, 0.5 * det_pose['h'] - wall_margin))))
         ch_mask = np.zeros((rh, rw), dtype=np.uint8)
         ch_mask[cy1:cy2, cx1:cx2] = 255
-        pin_gray, pin_ch = self.select_pin_gray(rect_img, roi_mask=ch_mask, channel_mode=channel_mode)
-        est_pin_r = float(tmpl_data.get('est_pin_radius', max(2.0, min(14.0, min(tpl_w, tpl_h) * 0.032))))
+        ch_mask = cv2.bitwise_and(ch_mask, interior_mask)
+        if not np.any(ch_mask):
+            ch_mask = interior_mask
+        pin_gray, pin_ch = self.select_pin_gray(
+            rect_img, roi_mask=ch_mask, channel_mode=channel_mode,
+            preferred_channel=tmpl_data.get('pin_channel')
+        )
+        est_pin_r = float(tmpl_data.get('est_pin_radius', max(2.0, min(80.0, min(tpl_w, tpl_h) * 0.032))))
         tophat = self.compute_tophat(pin_gray, pin_radius_px=est_pin_r)
 
-        in_vals = tophat[interior_mask > 0].astype(np.float64)
+        in_vals = tophat[interior_mask > 0]
+        if in_vals.size > 150000:
+            in_vals = in_vals[::max(1, in_vals.size // 150000)]
+        in_vals = in_vals.astype(np.float64)
         g_bg = float(np.median(in_vals)) if in_vals.size > 0 else 0.0
         g_sigma = max(float(np.median(np.abs(in_vals - g_bg))) * 1.4826, 2.0) if in_vals.size > 0 else 2.5
 
@@ -2264,6 +2513,8 @@ class VisionEngine:
                 min_ca = max(1.0, 0.45 * c_min, 0.5 * (f_max + c_min))
             else:
                 min_ca = max(1.0, 0.45 * c_min)
+            if user_coarse_min > 0.0:
+                min_ca = max(min_ca, user_coarse_min)
             c_cands = [b for b in cand_blobs if b['area'] >= min_ca]
             if len(c_cands) >= min(3, n_coarse):
                 c_pts = np.array([[b['cx'], b['cy']] for b in c_cands], dtype=np.float64)
@@ -2326,11 +2577,13 @@ class VisionEngine:
             pred_rect = (all_tpl_rect @ R_rect.T) + t_rect
             src_m, dst_m = [], []
             for i in range(all_tpl_rect.shape[0]):
-                wr_i = win_r_coarse if all_tpl_meta[i]['kind'] == 'coarse' else win_r
+                is_c = (all_tpl_meta[i]['kind'] == 'coarse')
+                wr_i = win_r_coarse if is_c else win_r
+                m_ov = user_coarse_min if (is_c and user_coarse_min > 0.0) else 0.0
                 m = self._measure_pin_in_window(
                     tophat, interior_mask, pred_rect[i, 0], pred_rect[i, 1],
                     win_r=wr_i, tpl_meta=all_tpl_meta[i], global_sigma=g_sigma,
-                    snr_k=max(2.5, snr_k - 0.6)
+                    snr_k=max(2.5, snr_k - 0.6), min_area_override=m_ov
                 )
                 if m is not None:
                     src_m.append(all_tpl_rect[i])
@@ -2370,11 +2623,13 @@ class VisionEngine:
         for i in range(all_tpl_rect.shape[0]):
             meta = all_tpl_meta[i]
             px_r, py_r = float(final_pred_rect[i, 0]), float(final_pred_rect[i, 1])
-            wr_i = win_r_coarse if meta['kind'] == 'coarse' else win_r
+            is_c = (meta['kind'] == 'coarse')
+            wr_i = win_r_coarse if is_c else win_r
+            m_ov = user_coarse_min if (is_c and user_coarse_min > 0.0) else 0.0
             meas = self._measure_pin_in_window(
                 tophat, interior_mask, px_r, py_r,
                 win_r=wr_i, tpl_meta=meta, global_sigma=g_sigma,
-                snr_k=max(2.2, snr_k - 0.9)
+                snr_k=max(2.2, snr_k - 0.9), min_area_override=m_ov
             )
             raw_meas.append(meas)
             tp = float(meta.get('peak', 0.0))
@@ -3147,18 +3402,21 @@ class VisionEngine:
             }
 
         params = tmpl_data.get('params') or {}
-        area_min = float(params.get('area_min', 10))
+        area_min = max(1.0, float(params.get('area_min', 10)))
+        user_coarse_min = max(0.0, float(params.get('coarse_area_min', 0) or 0))
         stats = tmpl_data.get('coarse_area_stats') or {}
-        c_min = float(stats.get('min', max(1.0, area_min)))
+        c_min = float(stats.get('min', max(1.0, user_coarse_min if user_coarse_min > 0 else area_min)))
         c_med = float(stats.get('med', c_min))
         c_max = float(stats.get('max', c_med))
         f_max = float(stats.get('fine_max', 0.0))
 
-        # 面积区间过滤：当粗针明显大于细针时，自动排除细针与超大金属外框反光
+        # 面积区间过滤：当粗针明显大于细针或用户显式设置了粗针最小面积时，排除细针、粗针侧面反光与超大金属外框
         if f_max > 0 and c_min > 1.5 * f_max:
             min_c_area = max(area_min, min(0.45 * c_min, c_min - 1.0), 0.5 * (f_max + c_min))
         else:
             min_c_area = max(area_min, 0.45 * c_min)
+        if user_coarse_min > 0.0:
+            min_c_area = max(min_c_area, user_coarse_min)
         max_c_area = max(c_max * 2.8, c_med * 3.5, 25.0)
 
         roi_img = img[ry:ry + rh_c, rx:rx + rw_c]
